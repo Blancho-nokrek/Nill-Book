@@ -668,16 +668,41 @@ fun OfflineContactsTab(
             Spacer(modifier = Modifier.height(12.dp))
         }
 
-        // Contact Items
-        items(filteredContacts, key = { it.id }) { contact ->
-            Card(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(vertical = 4.dp),
-                colors = CardDefaults.cardColors(containerColor = Slate900),
-                shape = RoundedCornerShape(12.dp),
-                border = androidx.compose.foundation.BorderStroke(0.5.dp, Slate800)
-            ) {
+        if (filteredContacts.isEmpty()) {
+            item {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 48.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Icon(Icons.Default.Contacts, contentDescription = null, tint = Slate600, modifier = Modifier.size(54.dp))
+                    Spacer(modifier = Modifier.height(12.dp))
+                    Text(
+                        text = if (searchQuery.isEmpty()) "No contacts saved yet" else "No contacts matching \"$searchQuery\"",
+                        color = Slate300,
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = "Contacts you save will appear here for offline calling and SMS",
+                        color = Slate500,
+                        fontSize = 13.sp
+                    )
+                }
+            }
+        } else {
+            // Contact Items
+            items(filteredContacts, key = { it.id }) { contact ->
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 4.dp),
+                    colors = CardDefaults.cardColors(containerColor = Slate900),
+                    shape = RoundedCornerShape(12.dp),
+                    border = androidx.compose.foundation.BorderStroke(0.5.dp, Slate800)
+                ) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -701,12 +726,29 @@ fun OfflineContactsTab(
                                 Icon(Icons.Default.Star, contentDescription = "Favorite", tint = Amber400, modifier = Modifier.size(13.dp))
                             }
                         }
-                        Text(
-                            text = contact.phone,
-                            color = Slate400,
-                            fontSize = 13.sp,
-                            fontFamily = FontFamily.Monospace
-                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                text = contact.phone,
+                                color = Slate400,
+                                fontSize = 13.sp,
+                                fontFamily = FontFamily.Monospace
+                            )
+                            Surface(
+                                color = Amber400.copy(alpha = 0.15f),
+                                shape = RoundedCornerShape(4.dp)
+                            ) {
+                                Text(
+                                    text = contact.phoneType.label,
+                                    color = Amber400,
+                                    fontSize = 9.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
+                                )
+                            }
+                        }
                         if (contact.syncStatus == SyncStatus.PENDING_SYNC) {
                             Text(
                                 text = "• Saved locally (Pending cloud sync)",
@@ -742,6 +784,7 @@ fun OfflineContactsTab(
             }
         }
     }
+}
 }
 
 @Composable

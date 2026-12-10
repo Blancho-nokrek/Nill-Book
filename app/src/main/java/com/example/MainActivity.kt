@@ -66,6 +66,9 @@ class MainActivity : ComponentActivity() {
         // Initialize Android ConnectivityManager NetworkCallback monitor
         NetworkMonitor.startMonitoring(this)
 
+        // Initialize Repository & Persistent Session (Auto-login like Facebook / Instagram)
+        NillBookRepository.initialize(this)
+
         setContent {
             NillBookTheme {
                 val context = LocalContext.current

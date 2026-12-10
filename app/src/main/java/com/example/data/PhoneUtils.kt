@@ -10,6 +10,7 @@ object PhoneUtils {
         Country("QA", "Qatar (+974)", "+974", "🇶🇦"),
         Country("KW", "Kuwait (+965)", "+965", "🇰🇼"),
         Country("OM", "Oman (+968)", "+968", "🇴🇲"),
+        Country("BH", "Bahrain (+973)", "+973", "🇧🇭"),
         Country("MY", "Malaysia (+60)", "+60", "🇲🇾"),
         Country("SG", "Singapore (+65)", "+65", "🇸🇬"),
         Country("NP", "Nepal (+977)", "+977", "🇳🇵"),
@@ -18,7 +19,20 @@ object PhoneUtils {
         Country("US", "United States (+1)", "+1", "🇺🇸"),
         Country("CA", "Canada (+1)", "+1", "🇨🇦"),
         Country("AU", "Australia (+61)", "+61", "🇦🇺"),
-        Country("IT", "Italy (+39)", "+39", "🇮🇹")
+        Country("IT", "Italy (+39)", "+39", "🇮🇹"),
+        Country("DE", "Germany (+49)", "+49", "🇩🇪"),
+        Country("FR", "France (+33)", "+33", "🇫🇷"),
+        Country("ES", "Spain (+34)", "+34", "🇪🇸"),
+        Country("TR", "Turkey (+90)", "+90", "🇹🇷"),
+        Country("EG", "Egypt (+20)", "+20", "🇪🇬"),
+        Country("ZA", "South Africa (+27)", "+27", "🇿🇦"),
+        Country("ID", "Indonesia (+62)", "+62", "🇮🇩"),
+        Country("TH", "Thailand (+66)", "+66", "🇹🇭"),
+        Country("PH", "Philippines (+63)", "+63", "🇵🇭"),
+        Country("JP", "Japan (+81)", "+81", "🇯🇵"),
+        Country("KR", "South Korea (+82)", "+82", "🇰🇷"),
+        Country("CN", "China (+86)", "+86", "🇨🇳"),
+        Country("BR", "Brazil (+55)", "+55", "🇧🇷")
     )
 
     val MONTHS = listOf(
@@ -75,6 +89,7 @@ object PhoneUtils {
     data class ParsedVCard(
         val name: String,
         val phone: String,
+        val phoneType: PhoneNumberType = PhoneNumberType.MOBILE,
         val email: String = "",
         val address: String = "",
         val birthday: String = ""
@@ -91,12 +106,13 @@ object PhoneUtils {
             var email = ""
             var address = ""
             var birthday = ""
-            val phones = mutableListOf<String>()
+            val phones = mutableListOf<Pair<String, PhoneNumberType>>()
 
             for (line in card.lines()) {
                 val idx = line.indexOf(":")
                 if (idx < 0) continue
-                val key = line.substring(0, idx).split(";")[0].uppercase()
+                val fullKey = line.substring(0, idx).uppercase()
+                val key = fullKey.split(";")[0]
                 val value = line.substring(idx + 1).trim()
                 if (value.isEmpty()) continue
 
@@ -108,7 +124,18 @@ object PhoneUtils {
                         val last = p.getOrNull(0) ?: ""
                         name = listOf(first, last).filter { it.isNotBlank() }.joinToString(" ").trim()
                     }
-                    key == "TEL" -> phones.add(value)
+                    key == "TEL" -> {
+                        val pType = when {
+                            fullKey.contains("HOME") -> PhoneNumberType.HOME
+                            fullKey.contains("WORK") -> PhoneNumberType.WORK
+                            fullKey.contains("MAIN") -> PhoneNumberType.MAIN
+                            fullKey.contains("FAX") -> PhoneNumberType.WORK_FAX
+                            fullKey.contains("PAGER") -> PhoneNumberType.PAGER
+                            fullKey.contains("OTHER") -> PhoneNumberType.OTHER
+                            else -> PhoneNumberType.MOBILE
+                        }
+                        phones.add(Pair(value, pType))
+                    }
                     key == "EMAIL" && email.isEmpty() -> email = value
                     key == "ADR" && address.isEmpty() -> {
                         address = value.split(";").filter { it.isNotBlank() }.joinToString(", ")
@@ -124,9 +151,9 @@ object PhoneUtils {
             }
 
             if (name.isNotEmpty()) {
-                for (phone in phones) {
+                for ((phone, pType) in phones) {
                     val normalized = toE164(phone, defaultCountry) ?: phone
-                    out.add(ParsedVCard(name, normalized, email, address, birthday))
+                    out.add(ParsedVCard(name, normalized, pType, email, address, birthday))
                 }
             }
         }

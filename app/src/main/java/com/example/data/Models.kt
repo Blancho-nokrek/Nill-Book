@@ -35,6 +35,18 @@ enum class ContactGroup(val label: String) {
     VIP("VIP")
 }
 
+enum class PhoneNumberType(val label: String) {
+    MOBILE("Mobile"),
+    HOME("Home"),
+    WORK("Work"),
+    MAIN("Main"),
+    WORK_FAX("Work Fax"),
+    HOME_FAX("Home Fax"),
+    PAGER("Pager"),
+    OTHER("Other"),
+    CUSTOM("Custom")
+}
+
 enum class SyncStatus {
     SYNCED,
     PENDING_SYNC,
@@ -45,7 +57,9 @@ data class Contact(
     val id: String,
     val name: String,
     val phone: String,
+    val phoneType: PhoneNumberType = PhoneNumberType.MOBILE,
     val secondaryPhone: String? = null,
+    val secondaryPhoneType: PhoneNumberType = PhoneNumberType.WORK,
     val email: String? = null,
     val address: String? = null,
     val birthday: String? = null,

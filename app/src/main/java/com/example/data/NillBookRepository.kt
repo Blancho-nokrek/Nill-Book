@@ -1,11 +1,23 @@
 package com.example.data
 
+import android.content.Context
+import android.content.SharedPreferences
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import org.json.JSONArray
+import org.json.JSONObject
 import java.util.UUID
 
 object NillBookRepository {
+
+    private var prefs: SharedPreferences? = null
+    private const val PREFS_NAME = "nillbook_app_data"
+    private const val KEY_CLEAN_V3 = "clean_data_v3_applied"
+    private const val KEY_CURRENT_USER = "key_current_user_json"
+    private const val KEY_USER_CONTACTS = "key_user_contacts_json"
+    private const val KEY_CONVERSATIONS = "key_conversations_json"
+    private const val KEY_CALL_LOGS = "key_call_logs_json"
 
     // Online / Offline Dual Mode State
     private val _isOnline = MutableStateFlow(true)
@@ -50,7 +62,7 @@ object NillBookRepository {
     private val _blockedUsers = MutableStateFlow<Set<String>>(setOf())
     val blockedUsers: StateFlow<Set<String>> = _blockedUsers.asStateFlow()
 
-    // Current logged-in user (null on launch: user must log in or create an account)
+    // Current logged-in user (persisted in SharedPreferences like Facebook/Instagram)
     private val _currentUser = MutableStateFlow<User?>(null)
     val currentUser: StateFlow<User?> = _currentUser.asStateFlow()
 
@@ -71,7 +83,64 @@ object NillBookRepository {
     data class CrowdsourcedEntry(val phone: String, val name: String, var count: Int)
     data class FriendshipEntry(val id: String, val requesterId: String, val addresseeId: String, var status: String)
 
-    init {
+    fun initialize(context: Context) {
+        val sp = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        prefs = sp
+
+        // 1. One-time clean-up of any previous legacy demo data
+        if (!sp.getBoolean(KEY_CLEAN_V3, false)) {
+            sp.edit()
+                .remove("nillbook_contacts_cache")
+                .remove("nillbook_chat_cache")
+                .remove("nillbook_demo_seeded")
+                .remove(KEY_USER_CONTACTS)
+                .remove(KEY_CONVERSATIONS)
+                .remove(KEY_CALL_LOGS)
+                .putBoolean(KEY_CLEAN_V3, true)
+                .apply()
+        }
+
+        // 2. Load persistent logged-in user session (Facebook/Instagram persistent login)
+        val userJson = sp.getString(KEY_CURRENT_USER, null)
+        if (!userJson.isNullOrBlank()) {
+            try {
+                val user = parseUserFromJson(userJson)
+                if (user != null) {
+                    _currentUser.value = user
+                    if (registeredUsers.none { it.id == user.id }) {
+                        registeredUsers.add(user)
+                    }
+                }
+            } catch (_: Exception) {}
+        }
+
+        // 3. Load user-saved contacts (if any)
+        val contactsJson = sp.getString(KEY_USER_CONTACTS, null)
+        if (!contactsJson.isNullOrBlank()) {
+            try {
+                val list = parseContactsFromJson(contactsJson)
+                _userContacts.value = list
+            } catch (_: Exception) {}
+        }
+
+        // 4. Load user-saved conversations (if any)
+        val convsJson = sp.getString(KEY_CONVERSATIONS, null)
+        if (!convsJson.isNullOrBlank()) {
+            try {
+                val list = parseConversationsFromJson(convsJson)
+                _conversations.value = list
+            } catch (_: Exception) {}
+        }
+
+        // 5. Load call logs (if any)
+        val callsJson = sp.getString(KEY_CALL_LOGS, null)
+        if (!callsJson.isNullOrBlank()) {
+            try {
+                val list = parseCallLogsFromJson(callsJson)
+                _callLogs.value = list
+            } catch (_: Exception) {}
+        }
+
         syncFriendsToContacts()
     }
 
@@ -117,10 +186,11 @@ object NillBookRepository {
         }
         if (changed) {
             _userContacts.value = current
+            persistContacts()
         }
     }
 
-    // Authentication
+    // Authentication with persistent session (like Facebook / Instagram)
     fun login(identifier: String, country: String): Boolean {
         val trimmed = identifier.trim()
         val user = if (trimmed.contains("@")) {
@@ -130,7 +200,7 @@ object NillBookRepository {
             registeredUsers.find { it.phone == e164 }
         }
         if (user != null) {
-            _currentUser.value = user
+            saveUserSession(user)
             return true
         }
         val isEmail = trimmed.contains("@")
@@ -142,8 +212,7 @@ object NillBookRepository {
             gender = "Male",
             birthday = "1996-01-01"
         )
-        registeredUsers.add(newUser)
-        _currentUser.value = newUser
+        saveUserSession(newUser)
         return true
     }
 
@@ -156,13 +225,21 @@ object NillBookRepository {
             gender = gender,
             birthday = birthday
         )
-        registeredUsers.add(newUser)
-        _currentUser.value = newUser
+        saveUserSession(newUser)
         return true
+    }
+
+    private fun saveUserSession(user: User) {
+        if (registeredUsers.none { it.id == user.id }) {
+            registeredUsers.add(user)
+        }
+        _currentUser.value = user
+        prefs?.edit()?.putString(KEY_CURRENT_USER, serializeUser(user))?.apply()
     }
 
     fun logout() {
         _currentUser.value = null
+        prefs?.edit()?.remove(KEY_CURRENT_USER)?.apply()
     }
 
     fun deleteAccount() {
@@ -170,6 +247,7 @@ object NillBookRepository {
         registeredUsers.removeAll { it.id == currentId }
         _friendships.value = _friendships.value.filterNot { it.requesterId == currentId || it.addresseeId == currentId }
         _currentUser.value = null
+        prefs?.edit()?.remove(KEY_CURRENT_USER)?.apply()
     }
 
     fun updateProfile(
@@ -200,6 +278,7 @@ object NillBookRepository {
         if (idx != -1) {
             registeredUsers[idx] = updated
         }
+        prefs?.edit()?.putString(KEY_CURRENT_USER, serializeUser(updated))?.apply()
     }
 
     fun updateProfilePhoto(photoUri: String) {
@@ -210,6 +289,7 @@ object NillBookRepository {
         if (idx != -1) {
             registeredUsers[idx] = updated
         }
+        prefs?.edit()?.putString(KEY_CURRENT_USER, serializeUser(updated))?.apply()
     }
 
     fun updateCoverPhoto(coverUri: String) {
@@ -220,6 +300,7 @@ object NillBookRepository {
         if (idx != -1) {
             registeredUsers[idx] = updated
         }
+        prefs?.edit()?.putString(KEY_CURRENT_USER, serializeUser(updated))?.apply()
     }
 
     fun getUserById(userId: String): User? {
@@ -263,7 +344,9 @@ object NillBookRepository {
         birthday: String? = null,
         secondaryPhone: String? = null,
         group: ContactGroup = ContactGroup.ALL,
-        isFavorite: Boolean = false
+        isFavorite: Boolean = false,
+        phoneType: PhoneNumberType = PhoneNumberType.MOBILE,
+        secondaryPhoneType: PhoneNumberType = PhoneNumberType.WORK
     ): Boolean {
         val current = _userContacts.value
         if (current.any { it.phone == phone }) {
@@ -274,7 +357,9 @@ object NillBookRepository {
             id = UUID.randomUUID().toString(),
             name = name.trim(),
             phone = phone.trim(),
+            phoneType = phoneType,
             secondaryPhone = secondaryPhone?.trim()?.ifEmpty { null },
+            secondaryPhoneType = secondaryPhoneType,
             email = email?.trim()?.ifEmpty { null },
             address = address?.trim()?.ifEmpty { null },
             birthday = birthday?.trim()?.ifEmpty { null },
@@ -285,6 +370,7 @@ object NillBookRepository {
             syncStatus = if (_isOnline.value) SyncStatus.SYNCED else SyncStatus.PENDING_SYNC
         )
         _userContacts.value = (current + newContact).sortedBy { it.name.lowercase() }
+        persistContacts()
 
         // Contribute to community crowdsourced directory
         val existingCrowd = crowdsourcedNames.find { it.phone == phone && it.name.equals(name, ignoreCase = true) }
@@ -305,7 +391,9 @@ object NillBookRepository {
         birthday: String?,
         secondaryPhone: String? = null,
         group: ContactGroup = ContactGroup.ALL,
-        isFavorite: Boolean = false
+        isFavorite: Boolean = false,
+        phoneType: PhoneNumberType = PhoneNumberType.MOBILE,
+        secondaryPhoneType: PhoneNumberType = PhoneNumberType.WORK
     ): Boolean {
         val current = _userContacts.value
         val existing = current.find { it.id == id } ?: return false
@@ -316,7 +404,9 @@ object NillBookRepository {
         val updated = existing.copy(
             name = name.trim(),
             phone = phone.trim(),
+            phoneType = phoneType,
             secondaryPhone = secondaryPhone?.trim()?.ifEmpty { null },
+            secondaryPhoneType = secondaryPhoneType,
             email = email?.trim()?.ifEmpty { null },
             address = address?.trim()?.ifEmpty { null },
             birthday = birthday?.trim()?.ifEmpty { null },
@@ -327,6 +417,7 @@ object NillBookRepository {
             syncStatus = if (_isOnline.value) SyncStatus.SYNCED else SyncStatus.PENDING_SYNC
         )
         _userContacts.value = current.map { if (it.id == id) updated else it }.sortedBy { it.name.lowercase() }
+        persistContacts()
         return true
     }
 
@@ -335,6 +426,7 @@ object NillBookRepository {
         _userContacts.value = current.map {
             if (it.id == id) it.copy(isFavorite = !it.isFavorite) else it
         }
+        persistContacts()
     }
 
     fun setContactGroup(id: String, group: ContactGroup) {
@@ -342,16 +434,18 @@ object NillBookRepository {
         _userContacts.value = current.map {
             if (it.id == id) it.copy(group = group) else it
         }
+        persistContacts()
     }
 
     fun deleteContact(id: String) {
         _userContacts.value = _userContacts.value.filter { it.id != id }
+        persistContacts()
     }
 
     fun importDeviceContacts(deviceContacts: List<Contact>): Int {
         var added = 0
         for (c in deviceContacts) {
-            if (addContact(c.name, c.phone, c.email, c.address, c.birthday)) {
+            if (addContact(c.name, c.phone, c.email, c.address, c.birthday, c.secondaryPhone, c.group, c.isFavorite, c.phoneType, c.secondaryPhoneType)) {
                 added++
             }
         }
@@ -362,7 +456,7 @@ object NillBookRepository {
         val parsedList = PhoneUtils.parseVcf(vcfText, country)
         var added = 0
         for (item in parsedList) {
-            if (addContact(item.name, item.phone, item.email, item.address, item.birthday)) {
+            if (addContact(item.name, item.phone, item.email, item.address, item.birthday, phoneType = item.phoneType)) {
                 added++
             }
         }
@@ -652,6 +746,7 @@ object NillBookRepository {
             )
         )
         _conversations.value = listOf(newGroup) + _conversations.value
+        persistConversations()
         return newGroup
     }
 
@@ -750,6 +845,7 @@ object NillBookRepository {
             )
         }
         _conversations.value = current
+        persistConversations()
     }
 
     /**
@@ -776,6 +872,7 @@ object NillBookRepository {
             }
         }
         _conversations.value = current
+        persistConversations()
         return decryptedMessages.size
     }
 
@@ -789,6 +886,7 @@ object NillBookRepository {
             }
             current[idx] = conv.copy(messages = updatedMessages)
             _conversations.value = current
+            persistConversations()
         }
     }
 
@@ -803,6 +901,7 @@ object NillBookRepository {
                 lastMessage = updatedMessages.lastOrNull()?.text ?: "No messages"
             )
             _conversations.value = current
+            persistConversations()
         }
     }
 
@@ -824,6 +923,7 @@ object NillBookRepository {
             }
             current[idx] = conv.copy(messages = updatedMessages)
             _conversations.value = current
+            persistConversations()
         }
     }
 
@@ -833,6 +933,7 @@ object NillBookRepository {
         if (idx != -1) {
             current[idx] = current[idx].copy(isPinned = !current[idx].isPinned)
             _conversations.value = current
+            persistConversations()
         }
     }
 
@@ -842,6 +943,7 @@ object NillBookRepository {
         if (idx != -1) {
             current[idx] = current[idx].copy(isArchived = !current[idx].isArchived)
             _conversations.value = current
+            persistConversations()
         }
     }
 
@@ -851,6 +953,7 @@ object NillBookRepository {
         if (idx != -1) {
             current[idx] = current[idx].copy(isMuted = !current[idx].isMuted)
             _conversations.value = current
+            persistConversations()
         }
     }
 
@@ -860,11 +963,13 @@ object NillBookRepository {
         if (idx != -1) {
             current[idx] = current[idx].copy(messages = emptyList(), lastMessage = "Chat cleared", unreadCount = 0)
             _conversations.value = current
+            persistConversations()
         }
     }
 
     fun deleteConversation(phone: String) {
         _conversations.value = _conversations.value.filterNot { it.phone == phone }
+        persistConversations()
     }
 
     // Call History Logs & Real-Time Call Simulation
@@ -890,10 +995,12 @@ object NillBookRepository {
             simSlot = simSlot
         )
         _callLogs.value = listOf(newEntry) + _callLogs.value
+        persistCallLogs()
     }
 
     fun clearCallLogs() {
         _callLogs.value = emptyList()
+        persistCallLogs()
     }
 
     // Interactive Real-Time Internet Call Controls
@@ -949,6 +1056,8 @@ object NillBookRepository {
                 it.copy(syncStatus = SyncStatus.SYNCED)
             } else it
         }
+        persistContacts()
+
         // 2. Sync pending messages
         _conversations.value = _conversations.value.map { conv ->
             val updatedMessages = conv.messages.map { msg ->
@@ -959,6 +1068,258 @@ object NillBookRepository {
             }
             conv.copy(messages = updatedMessages)
         }
+        persistConversations()
         return syncedCount
+    }
+
+    // ==========================================
+    // Local Persistence JSON Serialization
+    // ==========================================
+    private fun persistContacts() {
+        val sp = prefs ?: return
+        try {
+            val arr = JSONArray()
+            for (c in _userContacts.value) {
+                val obj = JSONObject()
+                obj.put("id", c.id)
+                obj.put("name", c.name)
+                obj.put("phone", c.phone)
+                obj.put("phoneType", c.phoneType.name)
+                obj.put("secondaryPhone", c.secondaryPhone ?: "")
+                obj.put("secondaryPhoneType", c.secondaryPhoneType.name)
+                obj.put("email", c.email ?: "")
+                obj.put("address", c.address ?: "")
+                obj.put("birthday", c.birthday ?: "")
+                obj.put("photo", c.photo ?: "")
+                obj.put("isFavorite", c.isFavorite)
+                obj.put("group", c.group.name)
+                obj.put("isRegisteredOnNillBook", c.isRegisteredOnNillBook)
+                obj.put("isOnline", c.isOnline)
+                obj.put("syncStatus", c.syncStatus.name)
+                arr.put(obj)
+            }
+            sp.edit().putString(KEY_USER_CONTACTS, arr.toString()).apply()
+        } catch (_: Exception) {}
+    }
+
+    private fun parseContactsFromJson(json: String): List<Contact> {
+        val list = mutableListOf<Contact>()
+        try {
+            val arr = JSONArray(json)
+            for (i in 0 until arr.length()) {
+                val obj = arr.getJSONObject(i)
+                list.add(
+                    Contact(
+                        id = obj.optString("id", UUID.randomUUID().toString()),
+                        name = obj.optString("name", "Contact"),
+                        phone = obj.optString("phone", ""),
+                        phoneType = try { PhoneNumberType.valueOf(obj.optString("phoneType", "MOBILE")) } catch (_: Exception) { PhoneNumberType.MOBILE },
+                        secondaryPhone = obj.optString("secondaryPhone").takeIf { it.isNotEmpty() },
+                        secondaryPhoneType = try { PhoneNumberType.valueOf(obj.optString("secondaryPhoneType", "WORK")) } catch (_: Exception) { PhoneNumberType.WORK },
+                        email = obj.optString("email").takeIf { it.isNotEmpty() },
+                        address = obj.optString("address").takeIf { it.isNotEmpty() },
+                        birthday = obj.optString("birthday").takeIf { it.isNotEmpty() },
+                        photo = obj.optString("photo").takeIf { it.isNotEmpty() },
+                        isFavorite = obj.optBoolean("isFavorite", false),
+                        group = try { ContactGroup.valueOf(obj.optString("group", "ALL")) } catch (_: Exception) { ContactGroup.ALL },
+                        isRegisteredOnNillBook = obj.optBoolean("isRegisteredOnNillBook", false),
+                        isOnline = obj.optBoolean("isOnline", false),
+                        syncStatus = try { SyncStatus.valueOf(obj.optString("syncStatus", "SYNCED")) } catch (_: Exception) { SyncStatus.SYNCED }
+                    )
+                )
+            }
+        } catch (_: Exception) {}
+        return list
+    }
+
+    private fun persistConversations() {
+        val sp = prefs ?: return
+        try {
+            val arr = JSONArray()
+            for (conv in _conversations.value) {
+                val obj = JSONObject()
+                obj.put("id", conv.id)
+                obj.put("contactName", conv.contactName)
+                obj.put("phone", conv.phone)
+                obj.put("lastMessage", conv.lastMessage)
+                obj.put("lastTimestamp", conv.lastTimestamp)
+                obj.put("unreadCount", conv.unreadCount)
+                obj.put("isPinned", conv.isPinned)
+                obj.put("isArchived", conv.isArchived)
+                obj.put("isMuted", conv.isMuted)
+                obj.put("isOnline", conv.isOnline)
+                obj.put("isGroup", conv.isGroup)
+                val membersArr = JSONArray()
+                conv.groupMembers.forEach { membersArr.put(it) }
+                obj.put("groupMembers", membersArr)
+
+                val msgArr = JSONArray()
+                for (m in conv.messages) {
+                    val mObj = JSONObject()
+                    mObj.put("id", m.id)
+                    mObj.put("text", m.text)
+                    mObj.put("timestamp", m.timestamp)
+                    mObj.put("isFromMe", m.isFromMe)
+                    mObj.put("channel", m.channel.name)
+                    mObj.put("status", m.status.name)
+                    mObj.put("attachmentUrl", m.attachmentUrl ?: "")
+                    mObj.put("attachmentType", m.attachmentType ?: "")
+                    mObj.put("audioDurationSeconds", m.audioDurationSeconds ?: 0)
+                    mObj.put("replyToText", m.replyToText ?: "")
+                    mObj.put("isEdited", m.isEdited)
+                    mObj.put("isEncrypted", m.isEncrypted)
+                    mObj.put("encryptionAlgorithm", m.encryptionAlgorithm)
+                    msgArr.put(mObj)
+                }
+                obj.put("messages", msgArr)
+                arr.put(obj)
+            }
+            sp.edit().putString(KEY_CONVERSATIONS, arr.toString()).apply()
+        } catch (_: Exception) {}
+    }
+
+    private fun parseConversationsFromJson(json: String): List<ChatConversation> {
+        val list = mutableListOf<ChatConversation>()
+        try {
+            val arr = JSONArray(json)
+            for (i in 0 until arr.length()) {
+                val obj = arr.getJSONObject(i)
+                val msgs = mutableListOf<ChatMessage>()
+                val msgArr = obj.optJSONArray("messages")
+                if (msgArr != null) {
+                    for (j in 0 until msgArr.length()) {
+                        val mObj = msgArr.getJSONObject(j)
+                        msgs.add(
+                            ChatMessage(
+                                id = mObj.optString("id", UUID.randomUUID().toString()),
+                                text = mObj.optString("text", ""),
+                                timestamp = mObj.optString("timestamp", "Just now"),
+                                isFromMe = mObj.optBoolean("isFromMe", true),
+                                channel = try { MessageChannel.valueOf(mObj.optString("channel", "INTERNET")) } catch (_: Exception) { MessageChannel.INTERNET },
+                                status = try { MessageDeliveryStatus.valueOf(mObj.optString("status", "DELIVERED")) } catch (_: Exception) { MessageDeliveryStatus.DELIVERED },
+                                attachmentUrl = mObj.optString("attachmentUrl").takeIf { it.isNotEmpty() },
+                                attachmentType = mObj.optString("attachmentType").takeIf { it.isNotEmpty() },
+                                audioDurationSeconds = mObj.optInt("audioDurationSeconds").takeIf { it > 0 },
+                                replyToText = mObj.optString("replyToText").takeIf { it.isNotEmpty() },
+                                isEdited = mObj.optBoolean("isEdited", false),
+                                isEncrypted = mObj.optBoolean("isEncrypted", true),
+                                encryptionAlgorithm = mObj.optString("encryptionAlgorithm", "AES-256-GCM / ECDH-P256")
+                            )
+                        )
+                    }
+                }
+                val members = mutableListOf<String>()
+                val membersArr = obj.optJSONArray("groupMembers")
+                if (membersArr != null) {
+                    for (k in 0 until membersArr.length()) {
+                        members.add(membersArr.getString(k))
+                    }
+                }
+                list.add(
+                    ChatConversation(
+                        id = obj.optString("id", UUID.randomUUID().toString()),
+                        contactName = obj.optString("contactName", "Chat"),
+                        phone = obj.optString("phone", ""),
+                        lastMessage = obj.optString("lastMessage", ""),
+                        lastTimestamp = obj.optString("lastTimestamp", "Just now"),
+                        unreadCount = obj.optInt("unreadCount", 0),
+                        isPinned = obj.optBoolean("isPinned", false),
+                        isArchived = obj.optBoolean("isArchived", false),
+                        isMuted = obj.optBoolean("isMuted", false),
+                        isOnline = obj.optBoolean("isOnline", true),
+                        messages = msgs,
+                        isGroup = obj.optBoolean("isGroup", false),
+                        groupMembers = members
+                    )
+                )
+            }
+        } catch (_: Exception) {}
+        return list
+    }
+
+    private fun persistCallLogs() {
+        val sp = prefs ?: return
+        try {
+            val arr = JSONArray()
+            for (c in _callLogs.value) {
+                val obj = JSONObject()
+                obj.put("id", c.id)
+                obj.put("name", c.name)
+                obj.put("phone", c.phone)
+                obj.put("type", c.type.name)
+                obj.put("timestamp", c.timestamp)
+                obj.put("duration", c.duration)
+                obj.put("mode", c.mode.name)
+                obj.put("simSlot", c.simSlot)
+                arr.put(obj)
+            }
+            sp.edit().putString(KEY_CALL_LOGS, arr.toString()).apply()
+        } catch (_: Exception) {}
+    }
+
+    private fun parseCallLogsFromJson(json: String): List<CallLogEntry> {
+        val list = mutableListOf<CallLogEntry>()
+        try {
+            val arr = JSONArray(json)
+            for (i in 0 until arr.length()) {
+                val obj = arr.getJSONObject(i)
+                list.add(
+                    CallLogEntry(
+                        id = obj.optString("id", UUID.randomUUID().toString()),
+                        name = obj.optString("name", "Caller"),
+                        phone = obj.optString("phone", ""),
+                        type = try { CallType.valueOf(obj.optString("type", "OUTGOING")) } catch (_: Exception) { CallType.OUTGOING },
+                        timestamp = obj.optString("timestamp", "Just now"),
+                        duration = obj.optString("duration", ""),
+                        mode = try { CallMode.valueOf(obj.optString("mode", "INTERNET_AUDIO")) } catch (_: Exception) { CallMode.INTERNET_AUDIO },
+                        simSlot = obj.optString("simSlot", "SIM 1")
+                    )
+                )
+            }
+        } catch (_: Exception) {}
+        return list
+    }
+
+    private fun serializeUser(u: User): String {
+        val obj = JSONObject()
+        obj.put("id", u.id)
+        obj.put("name", u.name)
+        obj.put("email", u.email)
+        obj.put("phone", u.phone)
+        obj.put("username", u.username)
+        obj.put("gender", u.gender)
+        obj.put("birthday", u.birthday)
+        obj.put("bio", u.bio)
+        obj.put("about", u.about)
+        obj.put("location", u.location)
+        obj.put("photo", u.photo ?: "")
+        obj.put("coverPhoto", u.coverPhoto ?: "")
+        obj.put("showNumberPublic", u.showNumberPublic)
+        obj.put("createdAt", u.createdAt)
+        return obj.toString()
+    }
+
+    private fun parseUserFromJson(json: String): User? {
+        return try {
+            val obj = JSONObject(json)
+            User(
+                id = obj.optString("id", "user_me"),
+                name = obj.optString("name", "User"),
+                email = obj.optString("email", ""),
+                phone = obj.optString("phone", ""),
+                username = obj.optString("username", "user"),
+                gender = obj.optString("gender", "Male"),
+                birthday = obj.optString("birthday", "1996-01-01"),
+                bio = obj.optString("bio", ""),
+                about = obj.optString("about", ""),
+                location = obj.optString("location", "Dhaka, Bangladesh"),
+                photo = obj.optString("photo").takeIf { it.isNotEmpty() },
+                coverPhoto = obj.optString("coverPhoto").takeIf { it.isNotEmpty() },
+                showNumberPublic = obj.optBoolean("showNumberPublic", false),
+                createdAt = obj.optString("createdAt", "2024-01-01")
+            )
+        } catch (_: Exception) {
+            null
+        }
     }
 }

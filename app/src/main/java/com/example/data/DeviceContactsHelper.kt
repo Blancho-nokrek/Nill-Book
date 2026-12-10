@@ -24,7 +24,8 @@ object DeviceContactsHelper {
             ContactsContract.CommonDataKinds.Phone.CONTACT_ID,
             ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
             ContactsContract.CommonDataKinds.Phone.NUMBER,
-            ContactsContract.CommonDataKinds.Phone.PHOTO_URI
+            ContactsContract.CommonDataKinds.Phone.PHOTO_URI,
+            ContactsContract.CommonDataKinds.Phone.TYPE
         )
 
         try {
@@ -41,6 +42,7 @@ object DeviceContactsHelper {
                 val nameIndex = it.getColumnIndex(ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME)
                 val numberIndex = it.getColumnIndex(ContactsContract.CommonDataKinds.Phone.NUMBER)
                 val photoIndex = it.getColumnIndex(ContactsContract.CommonDataKinds.Phone.PHOTO_URI)
+                val typeIndex = it.getColumnIndex(ContactsContract.CommonDataKinds.Phone.TYPE)
 
                 val seenPhones = mutableSetOf<String>()
 
@@ -54,11 +56,25 @@ object DeviceContactsHelper {
                     val id = if (idIndex != -1) it.getString(idIndex) ?: java.util.UUID.randomUUID().toString() else java.util.UUID.randomUUID().toString()
                     val photoUri = if (photoIndex != -1) it.getString(photoIndex) else null
 
+                    val rawType = if (typeIndex != -1) it.getInt(typeIndex) else ContactsContract.CommonDataKinds.Phone.TYPE_MOBILE
+                    val phoneType = when (rawType) {
+                        ContactsContract.CommonDataKinds.Phone.TYPE_HOME -> PhoneNumberType.HOME
+                        ContactsContract.CommonDataKinds.Phone.TYPE_WORK -> PhoneNumberType.WORK
+                        ContactsContract.CommonDataKinds.Phone.TYPE_MAIN -> PhoneNumberType.MAIN
+                        ContactsContract.CommonDataKinds.Phone.TYPE_FAX_WORK -> PhoneNumberType.WORK_FAX
+                        ContactsContract.CommonDataKinds.Phone.TYPE_FAX_HOME -> PhoneNumberType.HOME_FAX
+                        ContactsContract.CommonDataKinds.Phone.TYPE_PAGER -> PhoneNumberType.PAGER
+                        ContactsContract.CommonDataKinds.Phone.TYPE_OTHER -> PhoneNumberType.OTHER
+                        ContactsContract.CommonDataKinds.Phone.TYPE_CUSTOM -> PhoneNumberType.CUSTOM
+                        else -> PhoneNumberType.MOBILE
+                    }
+
                     contactList.add(
                         Contact(
                             id = "dev_$id",
                             name = name,
                             phone = cleanPhone,
+                            phoneType = phoneType,
                             photo = photoUri,
                             syncStatus = SyncStatus.SYNCED
                         )
@@ -78,9 +94,27 @@ object DeviceContactsHelper {
             sb.append("BEGIN:VCARD\n")
             sb.append("VERSION:3.0\n")
             sb.append("FN:${c.name}\n")
-            sb.append("TEL;TYPE=CELL:${c.phone}\n")
+            val vcfType = when (c.phoneType) {
+                PhoneNumberType.HOME -> "HOME"
+                PhoneNumberType.WORK -> "WORK"
+                PhoneNumberType.MAIN -> "MAIN,PREF"
+                PhoneNumberType.WORK_FAX -> "WORK;FAX"
+                PhoneNumberType.HOME_FAX -> "HOME;FAX"
+                PhoneNumberType.PAGER -> "PAGER"
+                PhoneNumberType.OTHER -> "VOICE"
+                PhoneNumberType.CUSTOM -> "CUSTOM"
+                PhoneNumberType.MOBILE -> "CELL"
+            }
+            sb.append("TEL;TYPE=$vcfType:${c.phone}\n")
             if (!c.secondaryPhone.isNullOrBlank()) {
-                sb.append("TEL;TYPE=WORK:${c.secondaryPhone}\n")
+                val secVcfType = when (c.secondaryPhoneType) {
+                    PhoneNumberType.HOME -> "HOME"
+                    PhoneNumberType.WORK -> "WORK"
+                    PhoneNumberType.MAIN -> "MAIN"
+                    PhoneNumberType.OTHER -> "VOICE"
+                    else -> "WORK"
+                }
+                sb.append("TEL;TYPE=$secVcfType:${c.secondaryPhone}\n")
             }
             if (!c.email.isNullOrBlank()) {
                 sb.append("EMAIL:${c.email}\n")

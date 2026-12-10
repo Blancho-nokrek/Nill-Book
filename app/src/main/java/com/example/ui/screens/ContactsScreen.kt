@@ -10,8 +10,10 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Chat
@@ -60,32 +62,6 @@ fun ContactsScreen(
 
     // Smart Call option dialog state
     var callDialogTarget by remember { mutableStateOf<Pair<String, String>?>(null) }
-
-    // Read Contacts Runtime Permission launcher
-    // Read Contacts Runtime Permission launcher - Auto imports on permission grant
-    val requestContactsPermissionLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.RequestPermission()
-    ) { isGranted: Boolean ->
-        if (isGranted) {
-            val deviceList = DeviceContactsHelper.readDeviceContacts(context)
-            val count = NillBookRepository.importDeviceContacts(deviceList)
-            if (count > 0) {
-                toastMessage = "Auto-synced $count contacts from phone!"
-            }
-        }
-    }
-
-    // Auto-request contact permission on launch and load device contacts automatically
-    LaunchedEffect(Unit) {
-        if (DeviceContactsHelper.hasContactsPermission(context)) {
-            val deviceList = DeviceContactsHelper.readDeviceContacts(context)
-            if (deviceList.isNotEmpty()) {
-                NillBookRepository.importDeviceContacts(deviceList)
-            }
-        } else {
-            requestContactsPermissionLauncher.launch(android.Manifest.permission.READ_CONTACTS)
-        }
-    }
 
     // Filter contacts by query and group
     val filteredContacts = remember(contacts, filterText, selectedGroup) {
@@ -335,16 +311,18 @@ fun ContactsScreen(
             initialName = if (editingContact == null) initialAddName.orEmpty() else "",
             initialPhone = if (editingContact == null) initialAddPhone.orEmpty() else "",
             onDismiss = { showContactDialog = false },
-            onSave = { name, phone, secPhone, email, address, birthday, group, isFav ->
+            onSave = { name, phone, pType, secPhone, secType, email, address, birthday, group, isFav ->
                 if (editingContact != null) {
                     val ok = NillBookRepository.updateContact(
                         id = editingContact!!.id,
                         name = name,
                         phone = phone,
+                        phoneType = pType,
                         email = email,
                         address = address,
                         birthday = birthday,
                         secondaryPhone = secPhone,
+                        secondaryPhoneType = secType,
                         group = group,
                         isFavorite = isFav
                     )
@@ -358,10 +336,12 @@ fun ContactsScreen(
                     val ok = NillBookRepository.addContact(
                         name = name,
                         phone = phone,
+                        phoneType = pType,
                         email = email,
                         address = address,
                         birthday = birthday,
                         secondaryPhone = secPhone,
+                        secondaryPhoneType = secType,
                         group = group,
                         isFavorite = isFav
                     )
@@ -481,12 +461,55 @@ fun AdvancedContactListItem(
                         fontWeight = FontWeight.Bold
                     )
                     Spacer(modifier = Modifier.height(2.dp))
-                    Text(
-                        text = contact.phone,
-                        color = Cyan400,
-                        fontSize = 13.sp,
-                        fontFamily = FontFamily.Monospace
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = contact.phone,
+                            color = Cyan400,
+                            fontSize = 13.sp,
+                            fontFamily = FontFamily.Monospace
+                        )
+                        Surface(
+                            color = Cyan400.copy(alpha = 0.15f),
+                            shape = RoundedCornerShape(4.dp),
+                            border = androidx.compose.foundation.BorderStroke(0.5.dp, Cyan400.copy(alpha = 0.4f))
+                        ) {
+                            Text(
+                                text = contact.phoneType.label,
+                                color = Cyan400,
+                                fontSize = 9.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                            )
+                        }
+                    }
+                    if (!contact.secondaryPhone.isNullOrBlank()) {
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                text = contact.secondaryPhone,
+                                color = Slate400,
+                                fontSize = 12.sp,
+                                fontFamily = FontFamily.Monospace
+                            )
+                            Surface(
+                                color = Slate800,
+                                shape = RoundedCornerShape(4.dp)
+                            ) {
+                                Text(
+                                    text = contact.secondaryPhoneType.label,
+                                    color = Slate300,
+                                    fontSize = 8.sp,
+                                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
+                                )
+                            }
+                        }
+                    }
                     Spacer(modifier = Modifier.height(3.dp))
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
@@ -600,11 +623,15 @@ fun AdvancedContactFormDialog(
     initialName: String = "",
     initialPhone: String = "",
     onDismiss: () -> Unit,
-    onSave: (name: String, phone: String, secondaryPhone: String?, email: String?, address: String?, birthday: String?, group: ContactGroup, isFavorite: Boolean) -> Unit
+    onSave: (name: String, phone: String, phoneType: PhoneNumberType, secondaryPhone: String?, secondaryPhoneType: PhoneNumberType, email: String?, address: String?, birthday: String?, group: ContactGroup, isFavorite: Boolean) -> Unit
 ) {
     var name by remember { mutableStateOf(existing?.name ?: initialName) }
     var phone by remember { mutableStateOf(existing?.phone ?: initialPhone) }
+    var phoneType by remember { mutableStateOf(existing?.phoneType ?: PhoneNumberType.MOBILE) }
     var secondaryPhone by remember { mutableStateOf(existing?.secondaryPhone.orEmpty()) }
+    var secondaryPhoneType by remember { mutableStateOf(existing?.secondaryPhoneType ?: PhoneNumberType.WORK) }
+    var showPrimaryTypeDropdown by remember { mutableStateOf(false) }
+    var showSecondaryTypeDropdown by remember { mutableStateOf(false) }
     var email by remember { mutableStateOf(existing?.email.orEmpty()) }
     var address by remember { mutableStateOf(existing?.address.orEmpty()) }
     var birthday by remember { mutableStateOf(existing?.birthday.orEmpty()) }
@@ -622,7 +649,8 @@ fun AdvancedContactFormDialog(
             Column(
                 modifier = Modifier
                     .padding(20.dp)
-                    .fillMaxWidth(),
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Text(
@@ -651,10 +679,67 @@ fun AdvancedContactFormDialog(
                     modifier = Modifier.fillMaxWidth().testTag("input_contact_name")
                 )
 
+                // Primary Phone Number & System Type
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("Primary Phone Type", color = Slate400, fontSize = 12.sp)
+                    Box {
+                        Surface(
+                            color = Slate800,
+                            shape = RoundedCornerShape(8.dp),
+                            border = androidx.compose.foundation.BorderStroke(1.dp, Cyan400.copy(alpha = 0.5f)),
+                            modifier = Modifier.clickable { showPrimaryTypeDropdown = true }
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = phoneType.label,
+                                    color = Cyan400,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Icon(
+                                    imageVector = Icons.Default.ArrowDropDown,
+                                    contentDescription = "Select Phone Type",
+                                    tint = Cyan400,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                        }
+                        DropdownMenu(
+                            expanded = showPrimaryTypeDropdown,
+                            onDismissRequest = { showPrimaryTypeDropdown = false },
+                            modifier = Modifier.background(Slate900)
+                        ) {
+                            PhoneNumberType.values().forEach { type ->
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            text = type.label,
+                                            color = if (type == phoneType) Cyan400 else Color.White,
+                                            fontWeight = if (type == phoneType) FontWeight.Bold else FontWeight.Normal
+                                        )
+                                    },
+                                    onClick = {
+                                        phoneType = type
+                                        showPrimaryTypeDropdown = false
+                                    }
+                                )
+                            }
+                        }
+                    }
+                }
+
                 OutlinedTextField(
                     value = phone,
                     onValueChange = { phone = it },
-                    label = { Text("Primary Phone Number *", color = Slate400) },
+                    label = { Text("Primary Phone (${phoneType.label}) *", color = Slate400) },
                     singleLine = true,
                     colors = OutlinedTextFieldDefaults.colors(
                         focusedBorderColor = Cyan400,
@@ -668,10 +753,67 @@ fun AdvancedContactFormDialog(
                     modifier = Modifier.fillMaxWidth().testTag("input_contact_phone")
                 )
 
+                // Secondary Phone Number & System Type
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("Secondary Phone Type", color = Slate400, fontSize = 12.sp)
+                    Box {
+                        Surface(
+                            color = Slate800,
+                            shape = RoundedCornerShape(8.dp),
+                            border = androidx.compose.foundation.BorderStroke(1.dp, Slate700),
+                            modifier = Modifier.clickable { showSecondaryTypeDropdown = true }
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = secondaryPhoneType.label,
+                                    color = Slate200,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Icon(
+                                    imageVector = Icons.Default.ArrowDropDown,
+                                    contentDescription = "Select Secondary Type",
+                                    tint = Slate400,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                        }
+                        DropdownMenu(
+                            expanded = showSecondaryTypeDropdown,
+                            onDismissRequest = { showSecondaryTypeDropdown = false },
+                            modifier = Modifier.background(Slate900)
+                        ) {
+                            PhoneNumberType.values().forEach { type ->
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            text = type.label,
+                                            color = if (type == secondaryPhoneType) Cyan400 else Color.White,
+                                            fontWeight = if (type == secondaryPhoneType) FontWeight.Bold else FontWeight.Normal
+                                        )
+                                    },
+                                    onClick = {
+                                        secondaryPhoneType = type
+                                        showSecondaryTypeDropdown = false
+                                    }
+                                )
+                            }
+                        }
+                    }
+                }
+
                 OutlinedTextField(
                     value = secondaryPhone,
                     onValueChange = { secondaryPhone = it },
-                    label = { Text("Secondary Phone (Optional)", color = Slate400) },
+                    label = { Text("Secondary Phone (${secondaryPhoneType.label}, Optional)", color = Slate400) },
                     singleLine = true,
                     colors = OutlinedTextFieldDefaults.colors(
                         focusedBorderColor = Cyan400,
@@ -779,7 +921,9 @@ fun AdvancedContactFormDialog(
                                 onSave(
                                     name.trim(),
                                     phone.trim(),
+                                    phoneType,
                                     secondaryPhone.trim().ifEmpty { null },
+                                    secondaryPhoneType,
                                     email.trim().ifEmpty { null },
                                     address.trim().ifEmpty { null },
                                     birthday.trim().ifEmpty { null },
