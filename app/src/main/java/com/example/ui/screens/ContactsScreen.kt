@@ -34,6 +34,7 @@ import androidx.compose.ui.window.Dialog
 import com.example.data.*
 import com.example.ui.components.ProfileAvatarPlaceholder
 import com.example.ui.components.SmartCallOptionDialog
+import com.example.ui.components.rememberDirectCallInvoker
 import com.example.ui.theme.*
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -47,6 +48,7 @@ fun ContactsScreen(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
+    val directCallInvoker = rememberDirectCallInvoker()
     val isOnline by NillBookRepository.isOnline.collectAsState()
     val contacts by NillBookRepository.userContacts.collectAsState()
 
@@ -61,7 +63,7 @@ fun ContactsScreen(
     var toastMessage by remember { mutableStateOf<String?>(null) }
 
     // Smart Call option dialog state
-    var callDialogTarget by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var callDialogTarget by remember { mutableStateOf<Contact?>(null) }
 
     // Filter contacts by query and group
     val filteredContacts = remember(contacts, filterText, selectedGroup) {
@@ -245,7 +247,7 @@ fun ContactsScreen(
                         contact = contact,
                         onContactClick = { onViewProfile?.invoke(contact.phone) },
                         onCallClick = {
-                            callDialogTarget = Pair(contact.name, contact.phone)
+                            callDialogTarget = contact
                         },
                         onMessageClick = { onOpenChat?.invoke(contact.phone, contact.name) },
                         onToggleFavorite = { NillBookRepository.toggleFavorite(contact.id) },
@@ -283,23 +285,28 @@ fun ContactsScreen(
     }
 }
 
-    // Smart Call Dialog
-    callDialogTarget?.let { (name, phone) ->
+    // Smart Call Dialog (Phone-style SIM 1/SIM 2 & Online picker)
+    callDialogTarget?.let { targetContact ->
         SmartCallOptionDialog(
-            contactName = name,
-            phone = phone,
+            contactName = targetContact.name,
+            phone = targetContact.phone,
+            secondaryPhone = targetContact.secondaryPhone,
             isOnline = isOnline,
             onDismiss = { callDialogTarget = null },
             onInternetAudioCall = {
-                NillBookRepository.startInternetCall(name, phone, CallMode.INTERNET_AUDIO)
+                NillBookRepository.startInternetCall(targetContact.name, targetContact.phone, CallMode.INTERNET_AUDIO)
             },
             onInternetVideoCall = {
-                NillBookRepository.startInternetCall(name, phone, CallMode.INTERNET_VIDEO)
+                NillBookRepository.startInternetCall(targetContact.name, targetContact.phone, CallMode.INTERNET_VIDEO)
             },
             onSimCall = { simSlot ->
-                NillBookRepository.recordCall(name, phone, CallType.OUTGOING, CallMode.SIM_CARRIER, simSlot)
-                val dialIntent = Intent(Intent.ACTION_DIAL, Uri.parse("tel:$phone"))
-                context.startActivity(dialIntent)
+                directCallInvoker(targetContact.name, targetContact.phone, simSlot)
+            },
+            onCallSpecificNumber = { chosenPhone, simSlot ->
+                directCallInvoker(targetContact.name, chosenPhone, simSlot)
+            },
+            onInternetCallSpecificNumber = { chosenPhone, mode ->
+                NillBookRepository.startInternetCall(targetContact.name, chosenPhone, mode)
             }
         )
     }
@@ -454,12 +461,24 @@ fun AdvancedContactListItem(
                 }
 
                 Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = contact.name,
-                        color = Color.White,
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.Bold
-                    )
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            text = contact.name,
+                            color = Color.White,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.weight(1f, fill = false)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Icon(
+                            imageVector = if (contact.isFavorite) Icons.Default.Star else Icons.Default.StarBorder,
+                            contentDescription = "Favorite",
+                            tint = if (contact.isFavorite) Amber400 else Slate600,
+                            modifier = Modifier
+                                .size(18.dp)
+                                .clickable { onToggleFavorite() }
+                        )
+                    }
                     Spacer(modifier = Modifier.height(2.dp))
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
@@ -571,45 +590,43 @@ fun AdvancedContactListItem(
                     }
                 }
 
-                // Favorite Star
-                IconButton(
-                    onClick = onToggleFavorite,
-                    modifier = Modifier.size(36.dp)
-                ) {
-                    Icon(
-                        imageVector = if (contact.isFavorite) Icons.Default.Star else Icons.Default.StarBorder,
-                        contentDescription = "Favorite",
-                        tint = if (contact.isFavorite) Amber400 else Slate600,
-                        modifier = Modifier.size(20.dp)
-                    )
-                }
+                Spacer(modifier = Modifier.width(8.dp))
 
-                // Call
-                IconButton(
-                    onClick = onCallClick,
-                    modifier = Modifier
-                        .size(36.dp)
-                        .testTag("contact_call_${contact.id}")
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Icon(Icons.Default.Call, contentDescription = "Call", tint = Emerald400, modifier = Modifier.size(19.dp))
-                }
+                    // Prominent Phone-Style Call Button (opens SIM 1 / SIM 2 & Online Call sheet)
+                    IconButton(
+                        onClick = onCallClick,
+                        modifier = Modifier
+                            .size(40.dp)
+                            .clip(CircleShape)
+                            .background(Emerald400.copy(alpha = 0.18f))
+                            .testTag("contact_call_${contact.id}")
+                    ) {
+                        Icon(Icons.Default.Call, contentDescription = "Call", tint = Emerald400, modifier = Modifier.size(20.dp))
+                    }
 
-                // Message
-                IconButton(
-                    onClick = onMessageClick,
-                    modifier = Modifier
-                        .size(36.dp)
-                        .testTag("contact_msg_${contact.id}")
-                ) {
-                    Icon(Icons.AutoMirrored.Filled.Chat, contentDescription = "Message", tint = Cyan400, modifier = Modifier.size(19.dp))
-                }
+                    // Message
+                    IconButton(
+                        onClick = onMessageClick,
+                        modifier = Modifier
+                            .size(40.dp)
+                            .clip(CircleShape)
+                            .background(Cyan400.copy(alpha = 0.14f))
+                            .testTag("contact_msg_${contact.id}")
+                    ) {
+                        Icon(Icons.AutoMirrored.Filled.Chat, contentDescription = "Message", tint = Cyan400, modifier = Modifier.size(19.dp))
+                    }
 
-                // Edit
-                IconButton(
-                    onClick = onEditClick,
-                    modifier = Modifier.size(36.dp)
-                ) {
-                    Icon(Icons.Default.Edit, contentDescription = "Edit", tint = Slate500, modifier = Modifier.size(18.dp))
+                    // Edit
+                    IconButton(
+                        onClick = onEditClick,
+                        modifier = Modifier.size(34.dp)
+                    ) {
+                        Icon(Icons.Default.Edit, contentDescription = "Edit", tint = Slate500, modifier = Modifier.size(17.dp))
+                    }
                 }
             }
         }

@@ -2,16 +2,35 @@ package com.example.data
 
 import android.content.Context
 import android.content.SharedPreferences
+import com.example.data.security.E2EEMessagingManager
+import com.example.data.security.E2EESendResult
+import com.example.data.security.EncryptedMessageEnvelope
+import com.example.data.security.ServerMessageRelayQueue
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
 
 object NillBookRepository {
 
+    private var appContext: Context? = null
     private var prefs: SharedPreferences? = null
+    private var firestoreService: FirestoreDatabaseService? = null
+
+    private val repoScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var cloudSyncJob: Job? = null
+    private var attachedUid: String? = null
+
     private const val PREFS_NAME = "nillbook_app_data"
     private const val KEY_CLEAN_V3 = "clean_data_v3_applied"
     private const val KEY_CURRENT_USER = "key_current_user_json"
@@ -54,40 +73,54 @@ object NillBookRepository {
         setOnlineMode(!_isOnline.value)
     }
 
-    // Active Call State (for In-App Real-Time Call Screen)
     private val _activeCallState = MutableStateFlow<ActiveCallState?>(null)
     val activeCallState: StateFlow<ActiveCallState?> = _activeCallState.asStateFlow()
 
-    // Blocked users set
+    private var onlineCallJob: Job? = null
+    private var onlineCallObserverJob: Job? = null
+    private var onlineCallTimeoutJob: Job? = null
+    private var onlineCallTimerJob: Job? = null
+    private var onlineCallAudioJob: Job? = null
+    private val handledIncomingCallIds = mutableSetOf<String>()
+
     private val _blockedUsers = MutableStateFlow<Set<String>>(setOf())
     val blockedUsers: StateFlow<Set<String>> = _blockedUsers.asStateFlow()
 
-    // Current logged-in user (persisted in SharedPreferences like Facebook/Instagram)
     private val _currentUser = MutableStateFlow<User?>(null)
     val currentUser: StateFlow<User?> = _currentUser.asStateFlow()
 
-    // Global registered directory users (Populated dynamically upon user registration)
+    private val _profileLoadedFromCloud = MutableStateFlow(false)
+    val profileLoadedFromCloud: StateFlow<Boolean> = _profileLoadedFromCloud.asStateFlow()
+
+    // Directory users synced from Firestore /directory_entries
     private val registeredUsers = mutableListOf<User>()
-
-    // Community crowdsourced phonebook saved names (Contributed dynamically)
-    private val crowdsourcedNames = mutableListOf<CrowdsourcedEntry>()
-
-    // User's private saved contacts with groups, favorites, and dual-mode sync status
-    private val _userContacts = MutableStateFlow<List<Contact>>(emptyList())
-    val userContacts: StateFlow<List<Contact>> = _userContacts.asStateFlow()
-
-    // Friendships: requesterId to addresseeId with status ("ACCEPTED", "PENDING")
-    private val _friendships = MutableStateFlow<List<FriendshipEntry>>(emptyList())
-    val friendships: StateFlow<List<FriendshipEntry>> = _friendships.asStateFlow()
 
     data class CrowdsourcedEntry(val phone: String, val name: String, var count: Int)
     data class FriendshipEntry(val id: String, val requesterId: String, val addresseeId: String, var status: String)
 
+    private val crowdsourcedNames = mutableListOf<CrowdsourcedEntry>()
+
+    private val _userContacts = MutableStateFlow<List<Contact>>(emptyList())
+    val userContacts: StateFlow<List<Contact>> = _userContacts.asStateFlow()
+
+    private val _friendships = MutableStateFlow<List<FriendshipEntry>>(emptyList())
+    val friendships: StateFlow<List<FriendshipEntry>> = _friendships.asStateFlow()
+
+    private val _conversations = MutableStateFlow<List<ChatConversation>>(emptyList())
+    val conversations: StateFlow<List<ChatConversation>> = _conversations.asStateFlow()
+
+    private val _callLogs = MutableStateFlow<List<CallLogEntry>>(emptyList())
+    val callLogs: StateFlow<List<CallLogEntry>> = _callLogs.asStateFlow()
+
     fun initialize(context: Context) {
-        val sp = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val app = context.applicationContext
+        appContext = app
+        if (firestoreService == null) {
+            firestoreService = FirestoreDatabaseService(app)
+        }
+        val sp = app.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         prefs = sp
 
-        // 1. One-time clean-up of any previous legacy demo data
         if (!sp.getBoolean(KEY_CLEAN_V3, false)) {
             sp.edit()
                 .remove("nillbook_contacts_cache")
@@ -100,58 +133,455 @@ object NillBookRepository {
                 .apply()
         }
 
-        // 2. Load persistent logged-in user session (Facebook/Instagram persistent login)
         val userJson = sp.getString(KEY_CURRENT_USER, null)
         if (!userJson.isNullOrBlank()) {
             try {
                 val user = parseUserFromJson(userJson)
                 if (user != null) {
                     _currentUser.value = user
-                    if (registeredUsers.none { it.id == user.id }) {
-                        registeredUsers.add(user)
-                    }
+                    upsertDirectoryMemory(user)
                 }
             } catch (_: Exception) {}
         }
 
-        // 3. Load user-saved contacts (if any)
         val contactsJson = sp.getString(KEY_USER_CONTACTS, null)
         if (!contactsJson.isNullOrBlank()) {
             try {
-                val list = parseContactsFromJson(contactsJson)
-                _userContacts.value = list
+                _userContacts.value = parseContactsFromJson(contactsJson)
             } catch (_: Exception) {}
         }
 
-        // 4. Load user-saved conversations (if any)
         val convsJson = sp.getString(KEY_CONVERSATIONS, null)
         if (!convsJson.isNullOrBlank()) {
             try {
-                val list = parseConversationsFromJson(convsJson)
-                _conversations.value = list
+                _conversations.value = parseConversationsFromJson(convsJson)
             } catch (_: Exception) {}
         }
 
-        // 5. Load call logs (if any)
         val callsJson = sp.getString(KEY_CALL_LOGS, null)
         if (!callsJson.isNullOrBlank()) {
             try {
-                val list = parseCallLogsFromJson(callsJson)
-                _callLogs.value = list
+                _callLogs.value = parseCallLogsFromJson(callsJson)
             } catch (_: Exception) {}
         }
 
+        DirectCommunicationHelper.registerSmsDeliveryReceiver(app)
         syncFriendsToContacts()
     }
 
+    fun attachCloudSync(context: Context, uid: String) {
+        val app = context.applicationContext
+        initialize(app)
+        if (attachedUid == uid && cloudSyncJob?.isActive == true) return
+        attachedUid = uid
+        cloudSyncJob?.cancel()
+
+        val db = firestoreService ?: FirestoreDatabaseService(app).also { firestoreService = it }
+
+        cloudSyncJob = repoScope.launch {
+            launch {
+                val initialProfile = db.getUserProfileOnce(uid)
+                if (initialProfile != null) {
+                    val domainUser = initialProfile.toUser()
+                    saveUserSession(domainUser)
+                    val pubKey = E2EEMessagingManager.getOrCreatePublicKeyBase64(uid)
+                    if (initialProfile.publicKeyBase64.isNullOrBlank()) {
+                        db.saveUserProfileAndDirectory(uid, domainUser, pubKey)
+                    }
+                } else {
+                    // Check if authenticated user needs profile completion
+                    _currentUser.value = null
+                }
+                _profileLoadedFromCloud.value = true
+
+                db.observeUserProfile(uid).collect { fsProfile ->
+                    if (fsProfile != null) {
+                        saveUserSession(fsProfile.toUser())
+                    }
+                }
+            }
+
+            launch {
+                db.observeDirectoryEntries().collect { entries ->
+                    synchronized(registeredUsers) {
+                        entries.forEach { entry ->
+                            val u = entry.toPublicUser()
+                            val idx = registeredUsers.indexOfFirst { it.id == u.id }
+                            if (idx >= 0) registeredUsers[idx] = u else registeredUsers.add(u)
+                            entry.publicKeyBase64?.let { pk ->
+                                if (u.phone.isNotBlank()) E2EEMessagingManager.registerDirectoryPublicKey(u.phone, pk)
+                                E2EEMessagingManager.registerDirectoryPublicKey(u.id, pk)
+                            }
+                        }
+                    }
+                }
+            }
+
+            launch {
+                db.observeContacts(uid).collect { cloudContacts ->
+                    if (cloudContacts.isNotEmpty()) {
+                        val localOnly = _userContacts.value.filter { local ->
+                            local.syncStatus == SyncStatus.PENDING_SYNC &&
+                                cloudContacts.none { c -> c.phone == local.phone }
+                        }
+                        _userContacts.value = (cloudContacts + localOnly).sortedBy { it.name.lowercase() }
+                        persistContacts()
+                    }
+                }
+            }
+
+            launch {
+                db.observeCallLogs(uid).collect { cloudLogs ->
+                    if (cloudLogs.isNotEmpty()) {
+                        val merged = (cloudLogs + _callLogs.value)
+                            .distinctBy { "${it.phone}|${it.timestamp}|${it.id}" }
+                            .take(120)
+                        _callLogs.value = merged
+                        persistCallLogs()
+                    }
+                }
+            }
+
+            var friendshipsInitialized = false
+            val knownIncomingRequestIds = mutableSetOf<String>()
+
+            launch {
+                db.observeFriendships(uid).collect { fsList ->
+                    val mapped = fsList.map {
+                        FriendshipEntry(it.id, it.requesterId, it.addresseeId, it.status)
+                    }
+                    _friendships.value = mapped
+                    syncFriendsToContacts()
+
+                    val incomingPending = mapped.filter { it.addresseeId == uid && it.status == "PENDING" }
+                    if (!friendshipsInitialized) {
+                        knownIncomingRequestIds.addAll(incomingPending.map { it.id })
+                        friendshipsInitialized = true
+                    } else {
+                        for (req in incomingPending) {
+                            if (knownIncomingRequestIds.add(req.id)) {
+                                val senderName = getUserById(req.requesterId)?.name ?: "Someone"
+                                NotificationHelper.showNotification(
+                                    context = app,
+                                    title = "New Friend Request",
+                                    message = "$senderName sent you a friend invitation on NillBook",
+                                    channelId = NotificationHelper.CHANNEL_FRIENDS,
+                                    navTarget = "FRIENDS"
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            launch {
+                db.observeMessages(uid).collect { fsMsgs ->
+                    if (fsMsgs.isNotEmpty()) {
+                        mergeCloudMessages(fsMsgs)
+                    }
+                }
+            }
+
+            launch {
+                db.observeIncomingEncryptedRelay(uid).collect { relayList ->
+                    val now = System.currentTimeMillis()
+                    for (relay in relayList) {
+                        if (relay.expiresAtEpochMs in 1..now) {
+                            // 7-day TTL reached — delete immediately without decrypting
+                            db.deleteRelayMessage(relay.id)
+                            continue
+                        }
+                        val env = EncryptedMessageEnvelope(
+                            messageId = relay.id,
+                            senderId = relay.senderId,
+                            senderPhone = relay.senderPhone,
+                            recipientId = relay.recipientUid,
+                            recipientPhone = relay.recipientPhone,
+                            senderPublicKeyBase64 = relay.senderPublicKeyBase64,
+                            ivBase64 = relay.ivBase64,
+                            ciphertextBase64 = relay.ciphertextBase64,
+                            expiresAt = relay.expiresAtEpochMs
+                        )
+                        val decrypted = E2EEMessagingManager.decryptEnvelopeOnDevice(env, uid)
+                            ?: _currentUser.value?.phone?.takeIf { it.isNotBlank() }?.let { phoneKey ->
+                                E2EEMessagingManager.decryptEnvelopeOnDevice(env, phoneKey)
+                            }
+                        if (decrypted != null) {
+                            val senderPhone = decrypted.replyToSender ?: relay.senderPhone
+                            val senderName = getContactByPhone(senderPhone)?.name
+                                ?: getUserById(relay.senderId)?.name
+                                ?: senderPhone
+                            appendIncomingChatMessage(senderPhone, senderName, decrypted)
+                            db.saveMessage(uid, senderPhone, senderName, decrypted)
+                            db.deleteRelayMessage(relay.id)
+                            NotificationHelper.showNotification(
+                                context = app,
+                                title = senderName,
+                                message = decrypted.text,
+                                channelId = NotificationHelper.CHANNEL_MESSAGES,
+                                navTarget = "CHAT",
+                                chatPhone = senderPhone,
+                                chatName = senderName
+                            )
+                        }
+                    }
+                }
+            }
+
+            launch {
+                db.observeIncomingOnlineCalls(uid).collect { ringingCalls ->
+                    val now = System.currentTimeMillis()
+                    for (call in ringingCalls) {
+                        val ageMs = call.createdAt?.toDate()?.time?.let { now - it } ?: 0L
+                        if (ageMs > 90_000L) continue
+                        if (!handledIncomingCallIds.add(call.id)) continue
+                        if (_activeCallState.value != null) {
+                            db.updateOnlineCallStatus(call.id, "DECLINED")
+                            continue
+                        }
+                        if (call.callerId == uid) continue
+
+                        val mode = if (call.mode == CallMode.INTERNET_VIDEO.name) {
+                            CallMode.INTERNET_VIDEO
+                        } else {
+                            CallMode.INTERNET_AUDIO
+                        }
+                        val displayName = getContactByPhone(call.callerPhone)?.name
+                            ?: call.callerName.ifBlank { call.callerPhone }
+                        _activeCallState.value = ActiveCallState(
+                            callId = call.id,
+                            contactName = displayName,
+                            phone = call.callerPhone,
+                            mode = mode,
+                            isIncoming = true,
+                            isConnected = false,
+                            peerUid = call.callerId,
+                            statusLabel = if (mode == CallMode.INTERNET_VIDEO) "Incoming NillBook Video Call" else "Incoming NillBook Audio Call"
+                        )
+                        OnlineVoiceCallEngine.startIncomingRingtone(app)
+                        NotificationHelper.showNotification(
+                            context = app,
+                            title = displayName,
+                            message = if (mode == CallMode.INTERNET_VIDEO) "Incoming NillBook Video Call..." else "Incoming NillBook Voice Call...",
+                            channelId = NotificationHelper.CHANNEL_CALLS,
+                            navTarget = "CALLS"
+                        )
+                        attachActiveCallObservers(db, call.id, uid, call.callerId, isOutgoing = false)
+                    }
+                }
+            }
+        }
+    }
+
+    fun detachCloudSync() {
+        cloudSyncJob?.cancel()
+        cloudSyncJob = null
+        attachedUid = null
+        _profileLoadedFromCloud.value = false
+    }
+
+    fun clearLocalSessionOnSignOut() {
+        _currentUser.value = null
+        _friendships.value = emptyList()
+        prefs?.edit()?.remove(KEY_CURRENT_USER)?.apply()
+    }
+
+    suspend fun saveAuthenticatedUserProfile(
+        uid: String,
+        name: String,
+        email: String,
+        phone: String,
+        gender: String,
+        birthday: String,
+        showPublic: Boolean = true
+    ): Result<Unit> {
+        val db = firestoreService ?: return Result.failure(IllegalStateException("Database unavailable"))
+        val pubKey = E2EEMessagingManager.getOrCreatePublicKeyBase64(uid)
+        val newUser = User(
+            id = uid,
+            name = name.trim(),
+            email = email.trim(),
+            phone = phone.trim(),
+            username = "caller_${uid.takeLast(4)}",
+            gender = gender,
+            birthday = birthday,
+            showNumberPublic = showPublic,
+            presence = UserPresence.ONLINE
+        )
+        val result = db.saveUserProfileAndDirectory(uid, newUser, pubKey)
+        if (result.isSuccess) {
+            saveUserSession(newUser)
+            _profileLoadedFromCloud.value = true
+        }
+        return result
+    }
+
+    fun syncDeviceRecords(context: Context) {
+        val app = context.applicationContext
+        val deviceContacts = DeviceContactsHelper.readDeviceContacts(app)
+        if (deviceContacts.isNotEmpty()) {
+            importDeviceContacts(deviceContacts)
+        }
+
+        val deviceCalls = DirectCommunicationHelper.readDeviceCallLogs(app, 40)
+        if (deviceCalls.isNotEmpty()) {
+            val current = _callLogs.value.toMutableList()
+            var changed = false
+            for (c in deviceCalls) {
+                if (current.none { it.id == c.id }) {
+                    current.add(c)
+                    changed = true
+                }
+            }
+            if (changed) {
+                _callLogs.value = current.take(120)
+                persistCallLogs()
+            }
+        }
+
+        val deviceSms = DirectCommunicationHelper.readDeviceSmsMessages(app, 60)
+        if (deviceSms.isNotEmpty()) {
+            val currentConvs = _conversations.value.toMutableList()
+            var changed = false
+            for ((senderPhone, msg) in deviceSms) {
+                val cName = getContactByPhone(senderPhone)?.name ?: senderPhone
+                val idx = currentConvs.indexOfFirst { it.phone == senderPhone }
+                if (idx >= 0) {
+                    val conv = currentConvs[idx]
+                    if (conv.messages.none { it.id == msg.id }) {
+                        currentConvs[idx] = conv.copy(
+                            lastMessage = msg.text,
+                            lastTimestamp = msg.timestamp,
+                            messages = conv.messages + msg
+                        )
+                        changed = true
+                    }
+                } else {
+                    currentConvs.add(
+                        ChatConversation(
+                            id = "sms_${senderPhone.hashCode()}",
+                            contactName = cName,
+                            phone = senderPhone,
+                            lastMessage = msg.text,
+                            lastTimestamp = msg.timestamp,
+                            unreadCount = 0,
+                            isOnline = false,
+                            messages = listOf(msg)
+                        )
+                    )
+                    changed = true
+                }
+            }
+            if (changed) {
+                _conversations.value = currentConvs
+                persistConversations()
+            }
+        }
+    }
+
+    private fun upsertDirectoryMemory(user: User) {
+        synchronized(registeredUsers) {
+            val idx = registeredUsers.indexOfFirst { it.id == user.id }
+            if (idx >= 0) registeredUsers[idx] = user else registeredUsers.add(user)
+        }
+    }
+
+    private fun mergeCloudMessages(fsMsgs: List<FsMessage>) {
+        val current = _conversations.value.toMutableList()
+        var changed = false
+        for (fsMsg in fsMsgs) {
+            val chatMsg = fsMsg.toChatMessage()
+            val phone = fsMsg.conversationPhone
+            val cName = fsMsg.contactName.ifBlank { getContactByPhone(phone)?.name ?: phone }
+            val idx = current.indexOfFirst { it.phone == phone }
+            if (idx >= 0) {
+                val conv = current[idx]
+                if (conv.messages.none { it.id == chatMsg.id }) {
+                    current[idx] = conv.copy(
+                        lastMessage = chatMsg.text,
+                        lastTimestamp = chatMsg.timestamp,
+                        messages = conv.messages + chatMsg
+                    )
+                    changed = true
+                }
+            } else {
+                current.add(
+                    ChatConversation(
+                        id = "conv_${phone.hashCode()}",
+                        contactName = cName,
+                        phone = phone,
+                        lastMessage = chatMsg.text,
+                        lastTimestamp = chatMsg.timestamp,
+                        messages = listOf(chatMsg)
+                    )
+                )
+                changed = true
+            }
+        }
+        if (changed) {
+            _conversations.value = current
+            persistConversations()
+        }
+    }
+
+    private fun appendIncomingChatMessage(senderPhone: String, senderName: String, msg: ChatMessage) {
+        val current = _conversations.value.toMutableList()
+        val idx = current.indexOfFirst { it.phone == senderPhone }
+        if (idx >= 0) {
+            val conv = current[idx]
+            if (conv.messages.any { it.id == msg.id }) return
+            current[idx] = conv.copy(
+                lastMessage = msg.text,
+                lastTimestamp = "Just now",
+                unreadCount = conv.unreadCount + 1,
+                messages = conv.messages + msg
+            )
+        } else {
+            current.add(
+                0,
+                ChatConversation(
+                    id = "conv_${UUID.randomUUID().toString().take(8)}",
+                    contactName = senderName,
+                    phone = senderPhone,
+                    lastMessage = msg.text,
+                    lastTimestamp = "Just now",
+                    unreadCount = 1,
+                    messages = listOf(msg)
+                )
+            )
+        }
+        _conversations.value = current
+        persistConversations()
+    }
+
+    private fun phonesMatchNormalized(a: String, b: String): Boolean {
+        val da = a.filter { it.isDigit() }
+        val db = b.filter { it.isDigit() }
+        if (da.isBlank() || db.isBlank()) return a.trim() == b.trim()
+        if (da == db) return true
+        if (da.length >= 7 && db.length >= 7) {
+            return da.takeLast(10) == db.takeLast(10)
+        }
+        return false
+    }
+
+    private fun findRegisteredUserForPhone(phone: String): User? {
+        val e164 = PhoneUtils.toE164(phone) ?: phone.trim()
+        return synchronized(registeredUsers) {
+            registeredUsers.firstOrNull { u ->
+                u.phone == e164 || phonesMatchNormalized(u.phone, phone)
+            }
+        }
+    }
+
     fun isUserRegistered(phone: String): Boolean {
-        val clean = phone.replace(" ", "").replace("-", "")
-        return registeredUsers.any { it.phone.replace(" ", "").replace("-", "") == clean } ||
-                _userContacts.value.any { it.phone.replace(" ", "").replace("-", "") == clean && it.isRegisteredOnNillBook }
+        val inDir = findRegisteredUserForPhone(phone) != null
+        return inDir || _userContacts.value.any {
+            phonesMatchNormalized(it.phone, phone) && it.isRegisteredOnNillBook
+        }
     }
 
     fun syncFriendsToContacts() {
-        val me = _currentUser.value ?: return
         val current = _userContacts.value.toMutableList()
         val friendList = getFriendsList().filter { it.status == "friends" }
         var changed = false
@@ -190,64 +620,40 @@ object NillBookRepository {
         }
     }
 
-    // Authentication with persistent session (like Facebook / Instagram)
-    fun login(identifier: String, country: String): Boolean {
-        val trimmed = identifier.trim()
-        val user = if (trimmed.contains("@")) {
-            registeredUsers.find { it.email.equals(trimmed, ignoreCase = true) }
-        } else {
-            val e164 = PhoneUtils.toE164(trimmed, country) ?: trimmed
-            registeredUsers.find { it.phone == e164 }
-        }
-        if (user != null) {
-            saveUserSession(user)
-            return true
-        }
-        val isEmail = trimmed.contains("@")
-        val newUser = User(
-            id = "user_${UUID.randomUUID().toString().take(8)}",
-            name = if (isEmail) trimmed.substringBefore("@").replaceFirstChar { it.uppercase() } else "User ${trimmed.takeLast(4)}",
-            email = if (isEmail) trimmed else "$trimmed@nillbook.app",
-            phone = if (isEmail) "" else (PhoneUtils.toE164(trimmed, country) ?: trimmed),
-            gender = "Male",
-            birthday = "1996-01-01"
-        )
-        saveUserSession(newUser)
-        return true
-    }
-
-    fun register(name: String, email: String, phone: String, gender: String, birthday: String): Boolean {
-        val newUser = User(
-            id = "user_${UUID.randomUUID().toString().take(8)}",
-            name = name.trim(),
-            email = email.trim(),
-            phone = phone.trim(),
-            gender = gender,
-            birthday = birthday
-        )
-        saveUserSession(newUser)
-        return true
-    }
-
     private fun saveUserSession(user: User) {
-        if (registeredUsers.none { it.id == user.id }) {
-            registeredUsers.add(user)
-        }
+        upsertDirectoryMemory(user)
         _currentUser.value = user
         prefs?.edit()?.putString(KEY_CURRENT_USER, serializeUser(user))?.apply()
     }
 
-    fun logout() {
-        _currentUser.value = null
-        prefs?.edit()?.remove(KEY_CURRENT_USER)?.apply()
+    fun logout(context: Context? = appContext) {
+        val ctx = context ?: appContext
+        if (ctx != null) {
+            repoScope.launch {
+                FirebaseAuthManager.signOut(ctx)
+            }
+        } else {
+            detachCloudSync()
+            clearLocalSessionOnSignOut()
+        }
     }
 
     fun deleteAccount() {
         val currentId = _currentUser.value?.id ?: return
-        registeredUsers.removeAll { it.id == currentId }
+        val db = firestoreService
+        val ctx = appContext
+        synchronized(registeredUsers) {
+            registeredUsers.removeAll { it.id == currentId }
+        }
         _friendships.value = _friendships.value.filterNot { it.requesterId == currentId || it.addresseeId == currentId }
-        _currentUser.value = null
-        prefs?.edit()?.remove(KEY_CURRENT_USER)?.apply()
+        repoScope.launch {
+            db?.deleteUserAccountData(currentId)
+            if (ctx != null) {
+                FirebaseAuthManager.signOut(ctx)
+            } else {
+                clearLocalSessionOnSignOut()
+            }
+        }
     }
 
     fun updateProfile(
@@ -273,45 +679,48 @@ object NillBookRepository {
             location = location.trim(),
             showNumberPublic = showPublic
         )
-        _currentUser.value = updated
-        val idx = registeredUsers.indexOfFirst { it.id == current.id }
-        if (idx != -1) {
-            registeredUsers[idx] = updated
+        saveUserSession(updated)
+        firestoreService?.let { db ->
+            val pubKey = E2EEMessagingManager.getOrCreatePublicKeyBase64(updated.id)
+            repoScope.launch {
+                db.saveUserProfileAndDirectory(updated.id, updated, pubKey)
+            }
         }
-        prefs?.edit()?.putString(KEY_CURRENT_USER, serializeUser(updated))?.apply()
     }
 
     fun updateProfilePhoto(photoUri: String) {
         val current = _currentUser.value ?: return
         val updated = current.copy(photo = photoUri)
-        _currentUser.value = updated
-        val idx = registeredUsers.indexOfFirst { it.id == current.id }
-        if (idx != -1) {
-            registeredUsers[idx] = updated
+        saveUserSession(updated)
+        firestoreService?.let { db ->
+            val pubKey = E2EEMessagingManager.getOrCreatePublicKeyBase64(updated.id)
+            repoScope.launch {
+                db.saveUserProfileAndDirectory(updated.id, updated, pubKey)
+            }
         }
-        prefs?.edit()?.putString(KEY_CURRENT_USER, serializeUser(updated))?.apply()
     }
 
     fun updateCoverPhoto(coverUri: String) {
         val current = _currentUser.value ?: return
         val updated = current.copy(coverPhoto = coverUri)
-        _currentUser.value = updated
-        val idx = registeredUsers.indexOfFirst { it.id == current.id }
-        if (idx != -1) {
-            registeredUsers[idx] = updated
+        saveUserSession(updated)
+        firestoreService?.let { db ->
+            val pubKey = E2EEMessagingManager.getOrCreatePublicKeyBase64(updated.id)
+            repoScope.launch {
+                db.saveUserProfileAndDirectory(updated.id, updated, pubKey)
+            }
         }
-        prefs?.edit()?.putString(KEY_CURRENT_USER, serializeUser(updated))?.apply()
     }
 
     fun getUserById(userId: String): User? {
         if (_currentUser.value?.id == userId) return _currentUser.value
-        return registeredUsers.find { it.id == userId }
+        return synchronized(registeredUsers) { registeredUsers.find { it.id == userId } }
     }
 
     fun getUserByPhone(phone: String): User? {
         if (_currentUser.value?.phone == phone) return _currentUser.value
         val e164 = PhoneUtils.toE164(phone) ?: phone
-        return registeredUsers.find { it.phone == phone || it.phone == e164 }
+        return synchronized(registeredUsers) { registeredUsers.find { it.phone == phone || it.phone == e164 } }
     }
 
     fun getContactByPhone(phone: String): Contact? {
@@ -328,9 +737,9 @@ object NillBookRepository {
             it.phone.replace(" ", "").replace("-", "") == clean
         }?.photo
         if (!contactPhoto.isNullOrBlank()) return contactPhoto
-        val userPhoto = registeredUsers.firstOrNull {
-            it.phone.replace(" ", "").replace("-", "") == clean
-        }?.photo
+        val userPhoto = synchronized(registeredUsers) {
+            registeredUsers.firstOrNull { it.phone.replace(" ", "").replace("-", "") == clean }?.photo
+        }
         if (!userPhoto.isNullOrBlank()) return userPhoto
         return null
     }
@@ -349,10 +758,9 @@ object NillBookRepository {
         secondaryPhoneType: PhoneNumberType = PhoneNumberType.WORK
     ): Boolean {
         val current = _userContacts.value
-        if (current.any { it.phone == phone }) {
-            return false // duplicate phone
-        }
-        val isRegistered = registeredUsers.any { it.phone == phone }
+        if (current.any { it.phone == phone }) return false
+
+        val isRegistered = isUserRegistered(phone)
         val newContact = Contact(
             id = UUID.randomUUID().toString(),
             name = name.trim(),
@@ -372,7 +780,15 @@ object NillBookRepository {
         _userContacts.value = (current + newContact).sortedBy { it.name.lowercase() }
         persistContacts()
 
-        // Contribute to community crowdsourced directory
+        val uid = attachedUid ?: _currentUser.value?.id
+        if (uid != null && _isOnline.value) {
+            firestoreService?.let { db ->
+                repoScope.launch { db.upsertContact(uid, newContact) }
+            }
+        } else {
+            addPendingSyncItem(PendingSyncItem(newContact.id, SyncItemType.CONTACT, newContact.name, newContact.phone, "Pending sync"))
+        }
+
         val existingCrowd = crowdsourcedNames.find { it.phone == phone && it.name.equals(name, ignoreCase = true) }
         if (existingCrowd != null) {
             existingCrowd.count++
@@ -400,7 +816,7 @@ object NillBookRepository {
         if (phone != existing.phone && current.any { it.phone == phone && it.id != id }) {
             return false
         }
-        val isRegistered = registeredUsers.any { it.phone == phone }
+        val isRegistered = isUserRegistered(phone)
         val updated = existing.copy(
             name = name.trim(),
             phone = phone.trim(),
@@ -418,28 +834,63 @@ object NillBookRepository {
         )
         _userContacts.value = current.map { if (it.id == id) updated else it }.sortedBy { it.name.lowercase() }
         persistContacts()
+
+        val uid = attachedUid ?: _currentUser.value?.id
+        if (uid != null && _isOnline.value) {
+            firestoreService?.let { db ->
+                repoScope.launch { db.upsertContact(uid, updated) }
+            }
+        }
         return true
     }
 
     fun toggleFavorite(id: String) {
         val current = _userContacts.value
+        var target: Contact? = null
         _userContacts.value = current.map {
-            if (it.id == id) it.copy(isFavorite = !it.isFavorite) else it
+            if (it.id == id) {
+                val u = it.copy(isFavorite = !it.isFavorite)
+                target = u
+                u
+            } else it
         }
         persistContacts()
+        val uid = attachedUid ?: _currentUser.value?.id
+        if (uid != null && target != null) {
+            firestoreService?.let { db ->
+                repoScope.launch { db.upsertContact(uid, target!!) }
+            }
+        }
     }
 
     fun setContactGroup(id: String, group: ContactGroup) {
         val current = _userContacts.value
+        var target: Contact? = null
         _userContacts.value = current.map {
-            if (it.id == id) it.copy(group = group) else it
+            if (it.id == id) {
+                val u = it.copy(group = group)
+                target = u
+                u
+            } else it
         }
         persistContacts()
+        val uid = attachedUid ?: _currentUser.value?.id
+        if (uid != null && target != null) {
+            firestoreService?.let { db ->
+                repoScope.launch { db.upsertContact(uid, target!!) }
+            }
+        }
     }
 
     fun deleteContact(id: String) {
         _userContacts.value = _userContacts.value.filter { it.id != id }
         persistContacts()
+        val uid = attachedUid ?: _currentUser.value?.id
+        if (uid != null) {
+            firestoreService?.let { db ->
+                repoScope.launch { db.deleteContact(uid, id) }
+            }
+        }
     }
 
     fun importDeviceContacts(deviceContacts: List<Contact>): Int {
@@ -463,7 +914,6 @@ object NillBookRepository {
         return added
     }
 
-    // Duplicate detection and merging
     fun findDuplicateContacts(): List<Pair<Contact, Contact>> {
         val list = _userContacts.value
         val duplicates = mutableListOf<Pair<Contact, Contact>>()
@@ -497,16 +947,36 @@ object NillBookRepository {
         _userContacts.value = current.filterNot { it.id == duplicateId }.map {
             if (it.id == primaryId) merged else it
         }
+        persistContacts()
+        deleteContact(duplicateId)
+        val uid = attachedUid ?: _currentUser.value?.id
+        if (uid != null) {
+            firestoreService?.let { db ->
+                repoScope.launch { db.upsertContact(uid, merged) }
+            }
+        }
         return true
     }
 
-    // Search Operations
+    suspend fun searchByNumberCloud(query: String, country: String): SearchResult? {
+        val e164 = PhoneUtils.toE164(query, country) ?: query.trim()
+        val dirEntry = firestoreService?.lookupDirectoryByPhone(e164)
+        if (dirEntry != null) {
+            val u = dirEntry.toPublicUser()
+            upsertDirectoryMemory(u)
+            dirEntry.publicKeyBase64?.let { E2EEMessagingManager.registerDirectoryPublicKey(e164, it) }
+        }
+        return searchByNumber(query, country)
+    }
+
     fun searchByNumber(query: String, country: String): SearchResult? {
         val me = _currentUser.value
         val meId = me?.id
         val e164 = PhoneUtils.toE164(query, country) ?: query.trim()
 
-        val owner = registeredUsers.find { it.phone == e164 }
+        val owner = synchronized(registeredUsers) {
+            registeredUsers.find { it.phone == e164 || it.phone == query.trim() }
+        }
         val friendStatus = getFriendStatus(meId, owner?.id)
 
         if (owner != null) {
@@ -517,12 +987,25 @@ object NillBookRepository {
                 registered = true,
                 userId = owner.id,
                 friendStatus = friendStatus,
-                numberVisible = true
+                numberVisible = true,
+                photo = owner.photo
             )
         }
 
-        val matchingCrowd = crowdsourcedNames.filter { it.phone == e164 }
-            .maxByOrNull { it.count }
+        val savedContact = getContactByPhone(e164)
+        if (savedContact != null) {
+            return SearchResult(
+                number = savedContact.phone,
+                name = savedContact.name,
+                count = 1,
+                registered = false,
+                friendStatus = "none",
+                numberVisible = true,
+                photo = savedContact.photo
+            )
+        }
+
+        val matchingCrowd = crowdsourcedNames.filter { it.phone == e164 }.maxByOrNull { it.count }
         if (matchingCrowd != null) {
             return SearchResult(
                 number = e164,
@@ -547,7 +1030,8 @@ object NillBookRepository {
         val results = mutableListOf<SearchResult>()
         val seenKeys = mutableSetOf<String>()
 
-        for (u in registeredUsers) {
+        val snapshot = synchronized(registeredUsers) { registeredUsers.toList() }
+        for (u in snapshot) {
             val score = FuzzyMatcher.matchScore(q, u.name)
             if (score > 0) {
                 val friendStatus = getFriendStatus(meId, u.id)
@@ -561,29 +1045,28 @@ object NillBookRepository {
                         registered = true,
                         userId = u.id,
                         friendStatus = friendStatus,
-                        numberVisible = visible
+                        numberVisible = visible,
+                        photo = u.photo
                     )
                 )
                 seenKeys.add("${u.phone}|${u.name}")
             }
         }
 
-        for (entry in crowdsourcedNames) {
-            val key = "${entry.phone}|${entry.name}"
+        for (c in _userContacts.value) {
+            val key = "${c.phone}|${c.name}"
             if (seenKeys.contains(key)) continue
-            val score = FuzzyMatcher.matchScore(q, entry.name)
-            if (score > 0) {
-                val visible = mySavedPhones.contains(entry.phone)
-                val displayNum = if (visible) entry.phone else PhoneUtils.maskNumber(entry.phone)
+            if (FuzzyMatcher.matchScore(q, c.name) > 0) {
                 results.add(
                     SearchResult(
-                        number = displayNum,
-                        name = entry.name,
-                        count = entry.count,
-                        registered = false,
+                        number = c.phone,
+                        name = c.name,
+                        count = 1,
+                        registered = c.isRegisteredOnNillBook,
                         userId = null,
                         friendStatus = "none",
-                        numberVisible = visible
+                        numberVisible = true,
+                        photo = c.photo
                     )
                 )
                 seenKeys.add(key)
@@ -591,8 +1074,7 @@ object NillBookRepository {
         }
 
         return results.sortedWith(
-            compareByDescending<SearchResult> { it.registered }
-                .thenByDescending { it.count }
+            compareByDescending<SearchResult> { it.registered }.thenByDescending { it.count }
         ).take(15)
     }
 
@@ -602,16 +1084,12 @@ object NillBookRepository {
         if (meId == otherId) return "self"
         val relation = _friendships.value.find {
             (it.requesterId == meId && it.addresseeId == otherId) ||
-            (it.requesterId == otherId && it.addresseeId == meId)
+                (it.requesterId == otherId && it.addresseeId == meId)
         } ?: return "none"
 
-        return if (relation.status == "ACCEPTED") {
-            "friends"
-        } else if (relation.requesterId == meId) {
-            "pending_out"
-        } else {
-            "pending_in"
-        }
+        return if (relation.status == "ACCEPTED") "friends"
+        else if (relation.requesterId == meId) "pending_out"
+        else "pending_in"
     }
 
     fun sendFriendRequest(targetUserId: String) {
@@ -620,16 +1098,22 @@ object NillBookRepository {
         val list = _friendships.value.toMutableList()
         val existing = list.find {
             (it.requesterId == me.id && it.addresseeId == targetUserId) ||
-            (it.requesterId == targetUserId && it.addresseeId == me.id)
+                (it.requesterId == targetUserId && it.addresseeId == me.id)
         }
         if (existing != null) {
             if (existing.requesterId == targetUserId) {
-                existing.status = "ACCEPTED"
+                acceptFriendRequest(existing.id)
             }
-        } else {
-            list.add(FriendshipEntry("f_${UUID.randomUUID().toString().take(6)}", me.id, targetUserId, "PENDING"))
+            return
         }
+        val pair = listOf(me.id, targetUserId).sorted()
+        val reqId = "f_${pair[0]}_${pair[1]}"
+        list.add(FriendshipEntry(reqId, me.id, targetUserId, "PENDING"))
         _friendships.value = list
+
+        firestoreService?.let { db ->
+            repoScope.launch { db.sendFriendRequest(me.id, targetUserId) }
+        }
     }
 
     fun acceptFriendRequest(requestId: String) {
@@ -637,18 +1121,32 @@ object NillBookRepository {
         list.find { it.id == requestId }?.status = "ACCEPTED"
         _friendships.value = list
         syncFriendsToContacts()
+        firestoreService?.let { db ->
+            repoScope.launch { db.acceptFriendRequest(requestId) }
+        }
     }
 
     fun declineFriendRequest(requestId: String) {
-        val list = _friendships.value.filter { it.id != requestId }
-        _friendships.value = list
+        _friendships.value = _friendships.value.filter { it.id != requestId }
+        firestoreService?.let { db ->
+            repoScope.launch { db.deleteFriendship(requestId) }
+        }
     }
 
     fun removeFriend(userId: String) {
         val me = _currentUser.value ?: return
+        val match = _friendships.value.find {
+            (it.requesterId == me.id && it.addresseeId == userId) ||
+                (it.requesterId == userId && it.addresseeId == me.id)
+        }
         _friendships.value = _friendships.value.filterNot {
             (it.requesterId == me.id && it.addresseeId == userId) ||
-            (it.requesterId == userId && it.addresseeId == me.id)
+                (it.requesterId == userId && it.addresseeId == me.id)
+        }
+        if (match != null) {
+            firestoreService?.let { db ->
+                repoScope.launch { db.deleteFriendship(match.id) }
+            }
         }
     }
 
@@ -665,7 +1163,7 @@ object NillBookRepository {
         val list = mutableListOf<FriendItem>()
         for (f in _friendships.value) {
             if (f.requesterId == me.id) {
-                val targetUser = registeredUsers.find { it.id == f.addresseeId } ?: continue
+                val targetUser = getUserById(f.addresseeId) ?: continue
                 val status = if (f.status == "ACCEPTED") "friends" else "pending_out"
                 val phoneToShow = if (status == "friends" || targetUser.showNumberPublic) targetUser.phone else PhoneUtils.maskNumber(targetUser.phone)
                 list.add(
@@ -673,6 +1171,7 @@ object NillBookRepository {
                         userId = targetUser.id,
                         name = targetUser.name,
                         phone = phoneToShow,
+                        photo = targetUser.photo,
                         requestId = f.id,
                         status = status,
                         isOnline = targetUser.presence == UserPresence.ONLINE,
@@ -680,7 +1179,7 @@ object NillBookRepository {
                     )
                 )
             } else if (f.addresseeId == me.id) {
-                val targetUser = registeredUsers.find { it.id == f.requesterId } ?: continue
+                val targetUser = getUserById(f.requesterId) ?: continue
                 val status = if (f.status == "ACCEPTED") "friends" else "pending_in"
                 val phoneToShow = if (status == "friends" || targetUser.showNumberPublic) targetUser.phone else PhoneUtils.maskNumber(targetUser.phone)
                 list.add(
@@ -688,6 +1187,7 @@ object NillBookRepository {
                         userId = targetUser.id,
                         name = targetUser.name,
                         phone = phoneToShow,
+                        photo = targetUser.photo,
                         requestId = f.id,
                         status = status,
                         isOnline = targetUser.presence == UserPresence.ONLINE,
@@ -703,26 +1203,32 @@ object NillBookRepository {
         val me = _currentUser.value ?: return emptyList()
         val activeIds = _friendships.value.flatMap { listOf(it.requesterId, it.addresseeId) }.toSet()
 
-        return registeredUsers
-            .filter { it.id != me.id && !activeIds.contains(it.id) }
-            .map { u ->
-                FriendSuggestion(
-                    userId = u.id,
-                    name = u.name,
-                    subtitle = "Registered Caller • Verified NILLBOOK Profile",
-                    mutualFriendsCount = 0,
-                    phone = PhoneUtils.maskNumber(u.phone),
-                    isOnline = u.presence == UserPresence.ONLINE
-                )
-            }
+        return synchronized(registeredUsers) {
+            registeredUsers
+                .filter { it.id != me.id && !activeIds.contains(it.id) }
+                .map { u ->
+                    FriendSuggestion(
+                        userId = u.id,
+                        name = u.name,
+                        subtitle = "Verified NILLBOOK Profile",
+                        mutualFriendsCount = 0,
+                        phone = if (u.showNumberPublic) u.phone else PhoneUtils.maskNumber(u.phone),
+                        isOnline = u.presence == UserPresence.ONLINE
+                    )
+                }
+        }
     }
-
-    // Conversations & Smart 3-Option Messaging (Internet, SMS, MMS)
-    private val _conversations = MutableStateFlow<List<ChatConversation>>(emptyList())
-    val conversations: StateFlow<List<ChatConversation>> = _conversations.asStateFlow()
 
     fun createGroupConversation(name: String, memberPhones: List<String>): ChatConversation {
         val groupId = "group_${UUID.randomUUID().toString().take(8)}"
+        val initialMsg = ChatMessage(
+            id = "msg_grp_${UUID.randomUUID().toString().take(6)}",
+            text = "Welcome to $name group! Created with ${memberPhones.size} members.",
+            timestamp = "Just now",
+            isFromMe = true,
+            channel = MessageChannel.INTERNET,
+            status = MessageDeliveryStatus.SENT
+        )
         val newGroup = ChatConversation(
             id = groupId,
             contactName = name,
@@ -734,19 +1240,16 @@ object NillBookRepository {
             isOnline = true,
             isGroup = true,
             groupMembers = memberPhones,
-            messages = listOf(
-                ChatMessage(
-                    id = "msg_grp_${UUID.randomUUID().toString().take(6)}",
-                    text = "Welcome to $name group! Created with ${memberPhones.size} members.",
-                    timestamp = "Just now",
-                    isFromMe = true,
-                    channel = MessageChannel.INTERNET,
-                    status = MessageDeliveryStatus.SENT
-                )
-            )
+            messages = listOf(initialMsg)
         )
         _conversations.value = listOf(newGroup) + _conversations.value
         persistConversations()
+        val uid = attachedUid ?: _currentUser.value?.id
+        if (uid != null) {
+            firestoreService?.let { db ->
+                repoScope.launch { db.saveMessage(uid, groupId, name, initialMsg) }
+            }
+        }
         return newGroup
     }
 
@@ -761,56 +1264,78 @@ object NillBookRepository {
         replyToText: String? = null
     ) {
         val trimmed = text.trim()
-        if (trimmed.isEmpty() && attachmentUrl == null) return
+        if (trimmed.isEmpty() && attachmentUrl == null && attachmentType == null) return
 
-        val me = _currentUser.value ?: registeredUsers.firstOrNull() ?: User(
+        val me = _currentUser.value ?: User(
             id = "user_me",
             name = "Me",
-            email = "me@nillbook.app",
+            email = "",
             phone = phone
         )
-        val isRecipientOnline = registeredUsers.find { it.phone == phone }?.presence == UserPresence.ONLINE && _isOnline.value
+        val recipientUser = getUserByPhone(phone)
+        val isRecipientOnline = recipientUser?.presence == UserPresence.ONLINE && _isOnline.value
+
+        val msgBodyText = when {
+            trimmed.isEmpty() && attachmentType == "image" -> "📷 Photo attachment"
+            trimmed.isEmpty() && attachmentType == "audio" -> "🎤 Voice message (${audioDuration ?: 1}s)"
+            else -> trimmed
+        }
 
         val newMsg: ChatMessage
+        var outboundEnvelope: EncryptedMessageEnvelope? = null
+
         if (channel == MessageChannel.INTERNET) {
-            // End-to-End Encryption (E2EE) with ECDH P-256 + AES-256-GCM
-            val result = com.example.data.security.E2EEMessagingManager.sendE2EEMessage(
+            val result = E2EEMessagingManager.sendE2EEMessage(
                 sender = me,
                 recipientPhone = phone,
                 recipientName = contactName,
-                plaintext = if (trimmed.isEmpty() && attachmentType == "image") "📷 Photo attachment" else if (trimmed.isEmpty() && attachmentType == "audio") "🎤 Voice message (${audioDuration ?: 4}s)" else trimmed,
+                plaintext = msgBodyText,
                 attachmentUrl = attachmentUrl,
                 attachmentType = attachmentType,
                 audioDuration = audioDuration,
                 replyToText = replyToText,
-                isRecipientOnline = isRecipientOnline
+                isRecipientOnline = isRecipientOnline,
+                recipientUid = recipientUser?.id
             )
 
             newMsg = when (result) {
-                is com.example.data.security.E2EESendResult.DeliveredImmediately -> result.localChatMessage
-                is com.example.data.security.E2EESendResult.QueuedOnServerForOfflineRecipient -> result.localChatMessage
-                is com.example.data.security.E2EESendResult.Error -> {
+                is E2EESendResult.DeliveredImmediately -> {
+                    outboundEnvelope = result.envelope
+                    result.localChatMessage
+                }
+                is E2EESendResult.QueuedOnServerForOfflineRecipient -> {
+                    outboundEnvelope = result.envelope
+                    result.localChatMessage
+                }
+                is E2EESendResult.Error -> {
                     ChatMessage(
                         id = "msg_${UUID.randomUUID().toString().take(8)}",
-                        text = trimmed,
+                        text = msgBodyText,
                         timestamp = "Just now",
                         isFromMe = true,
                         channel = channel,
                         status = MessageDeliveryStatus.FAILED,
+                        attachmentUrl = attachmentUrl,
+                        attachmentType = attachmentType,
+                        audioDurationSeconds = audioDuration,
                         isEncrypted = true,
                         encryptionAlgorithm = "AES-256-GCM / ECDH-P256"
                     )
                 }
             }
         } else {
-            // Carrier SIM SMS channel (Fallback when offline or user selected SMS)
+            val smsId = "sms_${UUID.randomUUID().toString().take(8)}"
+            val dispatched = appContext?.let { ctx ->
+                DirectCommunicationHelper.sendCarrierSms(ctx, phone, smsId, msgBodyText)
+            } ?: false
+
             newMsg = ChatMessage(
-                id = "msg_${UUID.randomUUID().toString().take(8)}",
-                text = if (trimmed.isEmpty() && attachmentType == "image") "📷 Photo attachment" else if (trimmed.isEmpty() && attachmentType == "audio") "🎤 Voice message (${audioDuration ?: 4}s)" else trimmed,
+                id = smsId,
+                text = msgBodyText,
                 timestamp = "Just now",
                 isFromMe = true,
                 channel = channel,
-                status = MessageDeliveryStatus.SENT,
+                status = if (dispatched) MessageDeliveryStatus.SENDING else MessageDeliveryStatus.FAILED,
                 attachmentUrl = attachmentUrl,
                 attachmentType = attachmentType,
                 audioDurationSeconds = audioDuration,
@@ -846,15 +1371,69 @@ object NillBookRepository {
         }
         _conversations.value = current
         persistConversations()
+
+        val uid = attachedUid ?: _currentUser.value?.id
+        if (uid != null && _isOnline.value) {
+            firestoreService?.let { db ->
+                repoScope.launch {
+                    db.saveMessage(uid, phone, contactName, newMsg)
+                    if (outboundEnvelope != null && recipientUser?.id != null && recipientUser.id != uid) {
+                        val queued = db.enqueueEncryptedRelay(outboundEnvelope!!, recipientUser.id)
+                        if (queued) {
+                            updateMessageStatus(phone, newMsg.id, MessageDeliveryStatus.SENT)
+                        }
+                    }
+                }
+            }
+        }
     }
 
-    /**
-     * Polls temporary server relay queue for any queued encrypted messages addressed to current user.
-     * When messages arrive, they are decrypted on device, stored locally, and immediately deleted from server.
-     */
+    fun updateMessageStatus(phone: String, messageId: String, newStatus: MessageDeliveryStatus) {
+        val current = _conversations.value.toMutableList()
+        val idx = current.indexOfFirst { it.phone == phone }
+        if (idx != -1) {
+            val conv = current[idx]
+            val updatedMessages = conv.messages.map {
+                if (it.id == messageId) it.copy(status = newStatus) else it
+            }
+            current[idx] = conv.copy(messages = updatedMessages)
+            _conversations.value = current
+            persistConversations()
+
+            val uid = attachedUid ?: _currentUser.value?.id
+            if (uid != null && _isOnline.value) {
+                firestoreService?.let { db ->
+                    repoScope.launch { db.updateMessage(uid, messageId, newStatus = newStatus) }
+                }
+            }
+        }
+    }
+
+    fun receiveIncomingSms(context: Context, senderPhone: String, body: String) {
+        initialize(context)
+        val senderName = getContactByPhone(senderPhone)?.name ?: senderPhone
+        val incomingMsg = ChatMessage(
+            id = "sms_in_${UUID.randomUUID().toString().take(8)}",
+            text = body,
+            timestamp = "Just now",
+            isFromMe = false,
+            channel = MessageChannel.SMS,
+            status = MessageDeliveryStatus.READ,
+            isEncrypted = false,
+            encryptionAlgorithm = "None (Carrier SIM)"
+        )
+        appendIncomingChatMessage(senderPhone, senderName, incomingMsg)
+        val uid = attachedUid ?: _currentUser.value?.id
+        if (uid != null && _isOnline.value) {
+            firestoreService?.let { db ->
+                repoScope.launch { db.saveMessage(uid, senderPhone, senderName, incomingMsg) }
+            }
+        }
+    }
+
     fun syncOfflineMessagesForCurrentUser(): Int {
         val me = _currentUser.value ?: return 0
-        val decryptedMessages = com.example.data.security.E2EEMessagingManager.syncPendingOfflineMessages(me.phone)
+        val decryptedMessages = E2EEMessagingManager.syncPendingOfflineMessages(me.id.ifBlank { me.phone })
         if (decryptedMessages.isEmpty()) return 0
 
         val current = _conversations.value.toMutableList()
@@ -887,6 +1466,12 @@ object NillBookRepository {
             current[idx] = conv.copy(messages = updatedMessages)
             _conversations.value = current
             persistConversations()
+            val uid = attachedUid ?: _currentUser.value?.id
+            if (uid != null && _isOnline.value) {
+                firestoreService?.let { db ->
+                    repoScope.launch { db.updateMessage(uid, messageId, newText = newText, isEdited = true) }
+                }
+            }
         }
     }
 
@@ -902,6 +1487,12 @@ object NillBookRepository {
             )
             _conversations.value = current
             persistConversations()
+            val uid = attachedUid ?: _currentUser.value?.id
+            if (uid != null) {
+                firestoreService?.let { db ->
+                    repoScope.launch { db.deleteMessage(uid, messageId) }
+                }
+            }
         }
     }
 
@@ -964,17 +1555,43 @@ object NillBookRepository {
             current[idx] = current[idx].copy(messages = emptyList(), lastMessage = "Chat cleared", unreadCount = 0)
             _conversations.value = current
             persistConversations()
+            val uid = attachedUid ?: _currentUser.value?.id
+            if (uid != null) {
+                firestoreService?.let { db ->
+                    repoScope.launch { db.deleteMessagesForConversation(uid, phone) }
+                }
+            }
         }
+    }
+
+    fun markConversationAsRead(phone: String) {
+        val current = _conversations.value.toMutableList()
+        val idx = current.indexOfFirst { it.phone == phone }
+        if (idx == -1) return
+        val conv = current[idx]
+        val hasUnreadStatus = conv.messages.any { !it.isFromMe && it.status != MessageDeliveryStatus.READ }
+        if (conv.unreadCount == 0 && !hasUnreadStatus) return
+
+        val updatedMessages = conv.messages.map { msg ->
+            if (!msg.isFromMe && msg.status != MessageDeliveryStatus.READ) {
+                msg.copy(status = MessageDeliveryStatus.READ)
+            } else msg
+        }
+        current[idx] = conv.copy(unreadCount = 0, messages = updatedMessages)
+        _conversations.value = current
+        persistConversations()
     }
 
     fun deleteConversation(phone: String) {
         _conversations.value = _conversations.value.filterNot { it.phone == phone }
         persistConversations()
+        val uid = attachedUid ?: _currentUser.value?.id
+        if (uid != null) {
+            firestoreService?.let { db ->
+                repoScope.launch { db.deleteMessagesForConversation(uid, phone) }
+            }
+        }
     }
-
-    // Call History Logs & Real-Time Call Simulation
-    private val _callLogs = MutableStateFlow<List<CallLogEntry>>(emptyList())
-    val callLogs: StateFlow<List<CallLogEntry>> = _callLogs.asStateFlow()
 
     fun recordCall(
         name: String,
@@ -996,34 +1613,309 @@ object NillBookRepository {
         )
         _callLogs.value = listOf(newEntry) + _callLogs.value
         persistCallLogs()
+
+        val uid = attachedUid ?: _currentUser.value?.id
+        if (uid != null && _isOnline.value) {
+            firestoreService?.let { db ->
+                repoScope.launch { db.addCallLog(uid, newEntry) }
+            }
+        }
     }
 
     fun clearCallLogs() {
         _callLogs.value = emptyList()
         persistCallLogs()
+        val uid = attachedUid ?: _currentUser.value?.id
+        if (uid != null) {
+            firestoreService?.let { db ->
+                repoScope.launch { db.clearCallLogs(uid) }
+            }
+        }
     }
 
-    // Interactive Real-Time Internet Call Controls
     fun startInternetCall(name: String, phone: String, mode: CallMode) {
+        onlineCallJob?.cancel()
+        onlineCallObserverJob?.cancel()
+        onlineCallTimeoutJob?.cancel()
+        onlineCallTimerJob?.cancel()
+        onlineCallAudioJob?.cancel()
+        val app = appContext
+        if (app != null) OnlineVoiceCallEngine.stopAll(app)
+
+        val me = _currentUser.value
+        val myUid = attachedUid ?: me?.id
+        val db = firestoreService
+        val callId = "call_${UUID.randomUUID().toString().replace("-", "").take(20)}"
+
+        if (app == null || myUid.isNullOrBlank() || db == null || !_isOnline.value) {
+            _activeCallState.value = ActiveCallState(
+                callId = callId,
+                contactName = name,
+                phone = phone,
+                mode = mode,
+                isIncoming = false,
+                isConnected = false,
+                statusLabel = "No Internet Connection",
+                callError = "Switch to Online Mode or connect to Wi-Fi / Mobile Data to place NillBook internet calls."
+            )
+            return
+        }
+
         _activeCallState.value = ActiveCallState(
-            callId = UUID.randomUUID().toString(),
+            callId = callId,
             contactName = name,
             phone = phone,
             mode = mode,
             isIncoming = false,
-            durationSeconds = 0,
-            isConnected = true
+            isConnected = false,
+            statusLabel = "Connecting..."
         )
+
+        onlineCallJob = repoScope.launch {
+            val e164 = PhoneUtils.toE164(phone) ?: phone.trim()
+            val peer = findRegisteredUserForPhone(phone)
+                ?: db.lookupDirectoryByPhone(e164)?.toPublicUser()?.also { upsertDirectoryMemory(it) }
+
+            if (peer == null) {
+                OnlineVoiceCallEngine.playDisconnectTone()
+                _activeCallState.value = _activeCallState.value?.copy(
+                    statusLabel = "Not Registered on NillBook",
+                    callError = "$phone is not registered on NillBook for internet calls yet. Place a SIM Call instead."
+                )
+                return@launch
+            }
+
+            if (peer.id == myUid) {
+                OnlineVoiceCallEngine.playDisconnectTone()
+                _activeCallState.value = _activeCallState.value?.copy(
+                    statusLabel = "Your Own Number",
+                    callError = "Cannot place an online call to your own NillBook account."
+                )
+                return@launch
+            }
+
+            val peerName = name.takeIf { it.isNotBlank() && it != phone } ?: peer.name
+            val createRes = db.createOnlineCallSession(
+                callId = callId,
+                callerId = myUid,
+                callerName = me?.name?.ifBlank { "NillBook User" } ?: "NillBook User",
+                callerPhone = me?.phone.orEmpty(),
+                calleeId = peer.id,
+                calleeName = peerName,
+                calleePhone = peer.phone.ifBlank { e164 },
+                mode = mode
+            )
+
+            if (createRes.isFailure) {
+                OnlineVoiceCallEngine.playDisconnectTone()
+                _activeCallState.value = _activeCallState.value?.copy(
+                    statusLabel = "Call Failed",
+                    callError = "Could not connect to NillBook call signaling. Please try again."
+                )
+                return@launch
+            }
+
+            _activeCallState.value = _activeCallState.value?.copy(
+                peerUid = peer.id,
+                contactName = peerName,
+                statusLabel = "Ringing..."
+            )
+            OnlineVoiceCallEngine.startRingbackTone()
+
+            attachActiveCallObservers(db, callId, myUid, peer.id, isOutgoing = true)
+
+            onlineCallTimeoutJob = repoScope.launch {
+                delay(45_000L)
+                val current = _activeCallState.value
+                if (current != null && current.callId == callId && !current.isConnected) {
+                    OnlineVoiceCallEngine.playDisconnectTone()
+                    db.updateOnlineCallStatus(callId, "MISSED")
+                    recordCall(
+                        name = current.contactName,
+                        phone = current.phone,
+                        type = CallType.OUTGOING,
+                        mode = current.mode,
+                        simSlot = "Internet",
+                        duration = "No Answer"
+                    )
+                    _activeCallState.value = current.copy(statusLabel = "No Answer", callError = "${current.contactName} did not answer.")
+                }
+            }
+        }
+    }
+
+    fun answerIncomingOnlineCall() {
+        val cur = _activeCallState.value ?: return
+        val db = firestoreService ?: return
+        val myUid = attachedUid ?: _currentUser.value?.id ?: return
+        if (!cur.isIncoming || cur.isConnected) return
+
+        onlineCallTimeoutJob?.cancel()
+        OnlineVoiceCallEngine.stopTones()
+        _activeCallState.value = cur.copy(
+            isConnected = true,
+            statusLabel = if (cur.mode == CallMode.INTERNET_VIDEO) "HD Internet Video • Connected" else "HD Internet Audio • Connected"
+        )
+        repoScope.launch {
+            db.updateOnlineCallStatus(cur.callId, "ACCEPTED")
+        }
+        startConnectedCallSession(db, cur.callId, myUid, cur.peerUid)
+    }
+
+    fun declineIncomingOnlineCall() {
+        val cur = _activeCallState.value ?: return
+        val db = firestoreService
+        appContext?.let { OnlineVoiceCallEngine.stopAll(it) }
+        onlineCallJob?.cancel()
+        onlineCallObserverJob?.cancel()
+        onlineCallTimeoutJob?.cancel()
+        onlineCallTimerJob?.cancel()
+        onlineCallAudioJob?.cancel()
+
+        recordCall(
+            name = cur.contactName,
+            phone = cur.phone,
+            type = CallType.MISSED,
+            mode = cur.mode,
+            simSlot = "Internet",
+            duration = "Declined"
+        )
+        _activeCallState.value = null
+        if (db != null) {
+            repoScope.launch { db.updateOnlineCallStatus(cur.callId, "DECLINED") }
+        }
+    }
+
+    private fun attachActiveCallObservers(
+        db: FirestoreDatabaseService,
+        callId: String,
+        myUid: String,
+        peerUid: String,
+        isOutgoing: Boolean
+    ) {
+        onlineCallObserverJob?.cancel()
+        onlineCallObserverJob = repoScope.launch {
+            db.observeOnlineCall(callId).collect { remote ->
+                val cur = _activeCallState.value ?: return@collect
+                if (cur.callId != callId) return@collect
+
+                when (remote?.status) {
+                    "ACCEPTED" -> {
+                        if (!cur.isConnected) {
+                            onlineCallTimeoutJob?.cancel()
+                            OnlineVoiceCallEngine.stopTones()
+                            _activeCallState.value = cur.copy(
+                                isConnected = true,
+                                statusLabel = if (cur.mode == CallMode.INTERNET_VIDEO) "HD Internet Video • Connected" else "HD Internet Audio • Connected"
+                            )
+                            startConnectedCallSession(db, callId, myUid, peerUid)
+                        }
+                    }
+                    "DECLINED" -> {
+                        onlineCallTimeoutJob?.cancel()
+                        appContext?.let { OnlineVoiceCallEngine.stopAll(it) }
+                        OnlineVoiceCallEngine.playDisconnectTone()
+                        onlineCallTimerJob?.cancel()
+                        onlineCallAudioJob?.cancel()
+                        recordCall(
+                            name = cur.contactName,
+                            phone = cur.phone,
+                            type = if (isOutgoing) CallType.OUTGOING else CallType.MISSED,
+                            mode = cur.mode,
+                            simSlot = "Internet",
+                            duration = "Declined"
+                        )
+                        _activeCallState.value = cur.copy(
+                            isConnected = false,
+                            statusLabel = "Call Declined",
+                            callError = "${cur.contactName} declined the call."
+                        )
+                        delay(1600L)
+                        if (_activeCallState.value?.callId == callId) {
+                            _activeCallState.value = null
+                        }
+                    }
+                    "ENDED", "MISSED" -> {
+                        onlineCallTimeoutJob?.cancel()
+                        appContext?.let { OnlineVoiceCallEngine.stopAll(it) }
+                        onlineCallTimerJob?.cancel()
+                        onlineCallAudioJob?.cancel()
+                        val logType = when {
+                            !cur.isConnected && !isOutgoing -> CallType.MISSED
+                            isOutgoing -> CallType.OUTGOING
+                            else -> CallType.INCOMING
+                        }
+                        val dur = if (cur.isConnected) "${cur.durationSeconds / 60}m ${cur.durationSeconds % 60}s" else "Missed"
+                        recordCall(
+                            name = cur.contactName,
+                            phone = cur.phone,
+                            type = logType,
+                            mode = cur.mode,
+                            simSlot = "Internet",
+                            duration = dur
+                        )
+                        _activeCallState.value = null
+                    }
+                }
+            }
+        }
+    }
+
+    private fun startConnectedCallSession(
+        db: FirestoreDatabaseService,
+        callId: String,
+        myUid: String,
+        peerUid: String
+    ) {
+        onlineCallTimerJob?.cancel()
+        onlineCallTimerJob = repoScope.launch {
+            while (isActive) {
+                delay(1000L)
+                val cur = _activeCallState.value ?: break
+                if (cur.callId != callId || !cur.isConnected) break
+                _activeCallState.value = cur.copy(durationSeconds = cur.durationSeconds + 1)
+            }
+        }
+
+        val app = appContext ?: return
+        val curState = _activeCallState.value
+        OnlineVoiceCallEngine.startAudioStream(
+            context = app,
+            speakerOn = curState?.isSpeakerOn ?: (curState?.mode == CallMode.INTERNET_VIDEO),
+            muted = curState?.isMuted ?: false
+        ) { seq, b64 ->
+            repoScope.launch {
+                db.sendOnlineAudioChunk(callId, myUid, peerUid, seq, b64)
+            }
+        }
+
+        onlineCallAudioJob?.cancel()
+        onlineCallAudioJob = repoScope.launch {
+            var lastPlayedSeq = -1L
+            db.observeOnlineAudioChunks(callId, myUid).collect { chunks ->
+                for (chunk in chunks) {
+                    if (chunk.seq > lastPlayedSeq) {
+                        lastPlayedSeq = chunk.seq
+                        OnlineVoiceCallEngine.playRemoteChunk(chunk.audioBase64)
+                    }
+                    db.deleteOnlineAudioChunk(callId, chunk.id)
+                }
+            }
+        }
     }
 
     fun toggleCallMute() {
         val cur = _activeCallState.value ?: return
-        _activeCallState.value = cur.copy(isMuted = !cur.isMuted)
+        val newMuted = !cur.isMuted
+        OnlineVoiceCallEngine.setMuted(newMuted)
+        _activeCallState.value = cur.copy(isMuted = newMuted)
     }
 
     fun toggleCallSpeaker() {
         val cur = _activeCallState.value ?: return
-        _activeCallState.value = cur.copy(isSpeakerOn = !cur.isSpeakerOn)
+        val newSpeaker = !cur.isSpeakerOn
+        appContext?.let { OnlineVoiceCallEngine.setSpeakerphone(it, newSpeaker) }
+        _activeCallState.value = cur.copy(isSpeakerOn = newSpeaker)
     }
 
     fun toggleCallVideo() {
@@ -1033,23 +1925,51 @@ object NillBookRepository {
 
     fun endActiveCall() {
         val cur = _activeCallState.value ?: return
-        recordCall(
-            name = cur.contactName,
-            phone = cur.phone,
-            type = CallType.OUTGOING,
-            mode = cur.mode,
-            simSlot = "Internet",
-            duration = "${cur.durationSeconds / 60}m ${cur.durationSeconds % 60}s"
-        )
+        onlineCallJob?.cancel()
+        onlineCallJob = null
+        onlineCallObserverJob?.cancel()
+        onlineCallObserverJob = null
+        onlineCallTimeoutJob?.cancel()
+        onlineCallTimeoutJob = null
+        onlineCallTimerJob?.cancel()
+        onlineCallTimerJob = null
+        onlineCallAudioJob?.cancel()
+        onlineCallAudioJob = null
+        appContext?.let { OnlineVoiceCallEngine.stopAll(it) }
+
+        if (cur.callError == null) {
+            val type = when {
+                cur.isIncoming && !cur.isConnected -> CallType.MISSED
+                cur.isIncoming -> CallType.INCOMING
+                else -> CallType.OUTGOING
+            }
+            val dur = if (cur.isConnected) "${cur.durationSeconds / 60}m ${cur.durationSeconds % 60}s" else "0m 0s"
+            recordCall(
+                name = cur.contactName,
+                phone = cur.phone,
+                type = type,
+                mode = cur.mode,
+                simSlot = "Internet",
+                duration = dur
+            )
+        }
+
+        val db = firestoreService
+        val finalStatus = if (cur.isConnected) "ENDED" else "MISSED"
         _activeCallState.value = null
+        if (db != null && cur.peerUid.isNotBlank()) {
+            repoScope.launch {
+                db.updateOnlineCallStatus(cur.callId, finalStatus)
+            }
+        }
     }
 
-    // Offline data synchronizer
     fun syncOfflineData(): Int {
         var syncedCount = _pendingSyncItems.value.size
         _pendingSyncItems.value = emptyList()
+        val uid = attachedUid ?: _currentUser.value?.id
 
-        // 1. Sync pending contacts
+        val pendingContacts = _userContacts.value.filter { it.syncStatus == SyncStatus.PENDING_SYNC }
         _userContacts.value = _userContacts.value.map {
             if (it.syncStatus == SyncStatus.PENDING_SYNC) {
                 syncedCount++
@@ -1058,7 +1978,14 @@ object NillBookRepository {
         }
         persistContacts()
 
-        // 2. Sync pending messages
+        if (uid != null) {
+            firestoreService?.let { db ->
+                repoScope.launch {
+                    pendingContacts.forEach { db.upsertContact(uid, it.copy(syncStatus = SyncStatus.SYNCED)) }
+                }
+            }
+        }
+
         _conversations.value = _conversations.value.map { conv ->
             val updatedMessages = conv.messages.map { msg ->
                 if (msg.status == MessageDeliveryStatus.SENDING) {
@@ -1072,9 +1999,6 @@ object NillBookRepository {
         return syncedCount
     }
 
-    // ==========================================
-    // Local Persistence JSON Serialization
-    // ==========================================
     private fun persistContacts() {
         val sp = prefs ?: return
         try {

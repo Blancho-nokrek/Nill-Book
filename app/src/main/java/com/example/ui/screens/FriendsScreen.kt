@@ -30,6 +30,7 @@ import com.example.data.FriendSuggestion
 import com.example.data.NillBookRepository
 import com.example.ui.components.InitialsAvatar
 import com.example.ui.components.ProfileAvatarPlaceholder
+import com.example.ui.components.rememberDirectCallInvoker
 import com.example.ui.theme.*
 
 enum class FriendsTab {
@@ -46,6 +47,7 @@ fun FriendsScreen(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
+    val directCallInvoker = rememberDirectCallInvoker()
     val friendships by NillBookRepository.friendships.collectAsState()
     val allFriends = remember(friendships) { NillBookRepository.getFriendsList() }
     val suggestions = remember(friendships) { NillBookRepository.getFriendSuggestions() }
@@ -465,9 +467,7 @@ fun FriendsScreen(
                                         if (onTriggerCall != null) {
                                             onTriggerCall(friend.name, it)
                                         } else {
-                                            NillBookRepository.recordCall(friend.name, it, CallType.OUTGOING)
-                                            val dialIntent = Intent(Intent.ACTION_DIAL, Uri.parse("tel:$it"))
-                                            context.startActivity(dialIntent)
+                                            directCallInvoker(friend.name, it, "SIM 1")
                                         }
                                     }
                                 }

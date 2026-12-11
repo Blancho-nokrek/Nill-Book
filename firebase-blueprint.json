@@ -1,0 +1,222 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private owner-only user profile and contact metadata stored at /users/{userId}.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "name": { "type": "string" },
+        "email": { "type": "string" },
+        "phone": { "type": "string" },
+        "username": { "type": "string" },
+        "gender": { "type": "string" },
+        "birthday": { "type": "string" },
+        "bio": { "type": "string" },
+        "about": { "type": "string" },
+        "location": { "type": "string" },
+        "photo": { "type": "string" },
+        "coverPhoto": { "type": "string" },
+        "showNumberPublic": { "type": "boolean" },
+        "presence": { "type": "string" },
+        "publicKeyBase64": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "name", "phone", "showNumberPublic", "createdAt", "updatedAt"]
+    },
+    "DirectoryEntry": {
+      "title": "DirectoryEntry",
+      "description": "Public caller directory entry without PII stored at /directory_entries/{entryId} for verified caller ID and E2EE key discovery.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "name": { "type": "string" },
+        "phone": { "type": "string" },
+        "publicKeyBase64": { "type": "string" },
+        "showNumberPublic": { "type": "boolean" },
+        "presence": { "type": "string" },
+        "photo": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "name", "phone", "showNumberPublic", "presence", "createdAt", "updatedAt"]
+    },
+    "UserContact": {
+      "title": "UserContact",
+      "description": "User's private saved contact record at /users/{userId}/contacts/{contactId}.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string" },
+        "name": { "type": "string" },
+        "phone": { "type": "string" },
+        "phoneType": { "type": "string" },
+        "secondaryPhone": { "type": "string" },
+        "secondaryPhoneType": { "type": "string" },
+        "email": { "type": "string" },
+        "address": { "type": "string" },
+        "birthday": { "type": "string" },
+        "photo": { "type": "string" },
+        "isFavorite": { "type": "boolean" },
+        "group": { "type": "string" },
+        "isRegisteredOnNillBook": { "type": "boolean" },
+        "isOnline": { "type": "boolean" },
+        "syncStatus": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "name", "phone", "phoneType", "group", "isFavorite", "createdAt", "updatedAt"]
+    },
+    "CallLogRecord": {
+      "title": "CallLogRecord",
+      "description": "User's private call log record at /users/{userId}/call_logs/{logId}.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string" },
+        "name": { "type": "string" },
+        "phone": { "type": "string" },
+        "type": { "type": "string" },
+        "timestampText": { "type": "string" },
+        "duration": { "type": "string" },
+        "mode": { "type": "string" },
+        "simSlot": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "name", "phone", "type", "mode", "simSlot", "createdAt"]
+    },
+    "UserMessageRecord": {
+      "title": "UserMessageRecord",
+      "description": "User's personal synced message record at /users/{userId}/messages/{messageId}.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string" },
+        "conversationPhone": { "type": "string" },
+        "contactName": { "type": "string" },
+        "text": { "type": "string" },
+        "timestampText": { "type": "string" },
+        "isFromMe": { "type": "boolean" },
+        "channel": { "type": "string" },
+        "status": { "type": "string" },
+        "attachmentUrl": { "type": "string" },
+        "attachmentType": { "type": "string" },
+        "audioDurationSeconds": { "type": "integer" },
+        "replyToText": { "type": "string" },
+        "isEdited": { "type": "boolean" },
+        "isEncrypted": { "type": "boolean" },
+        "encryptionAlgorithm": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "conversationPhone", "text", "isFromMe", "channel", "status", "createdAt", "updatedAt"]
+    },
+    "Friendship": {
+      "title": "Friendship",
+      "description": "Friend request or established connection between two authenticated users at /friendships/{friendshipId}.",
+      "type": "object",
+      "properties": {
+        "requesterId": { "type": "string" },
+        "addresseeId": { "type": "string" },
+        "status": { "type": "string", "enum": ["PENDING", "ACCEPTED"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["requesterId", "addresseeId", "status", "createdAt", "updatedAt"]
+    },
+    "EncryptedRelayMessage": {
+      "title": "EncryptedRelayMessage",
+      "description": "Zero-knowledge encrypted E2EE relay payload for offline recipients at /encrypted_relay/{messageId} (7-day max TTL, purged on delivery).",
+      "type": "object",
+      "properties": {
+        "senderId": { "type": "string" },
+        "senderPhone": { "type": "string" },
+        "recipientUid": { "type": "string" },
+        "recipientPhone": { "type": "string" },
+        "senderPublicKeyBase64": { "type": "string" },
+        "ivBase64": { "type": "string" },
+        "ciphertextBase64": { "type": "string" },
+        "expiresAtEpochMs": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "senderId",
+        "senderPhone",
+        "recipientUid",
+        "recipientPhone",
+        "senderPublicKeyBase64",
+        "ivBase64",
+        "ciphertextBase64",
+        "expiresAtEpochMs",
+        "createdAt"
+      ]
+    },
+    "OnlineCallSession": {
+      "title": "OnlineCallSession",
+      "description": "Real-time internet audio/video call signaling document at /online_calls/{callId}.",
+      "type": "object",
+      "properties": {
+        "callerId": { "type": "string" },
+        "callerName": { "type": "string" },
+        "callerPhone": { "type": "string" },
+        "calleeId": { "type": "string" },
+        "calleeName": { "type": "string" },
+        "calleePhone": { "type": "string" },
+        "mode": { "type": "string", "enum": ["INTERNET_AUDIO", "INTERNET_VIDEO"] },
+        "status": { "type": "string", "enum": ["RINGING", "ACCEPTED", "DECLINED", "ENDED", "MISSED"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["callerId", "callerName", "callerPhone", "calleeId", "calleeName", "calleePhone", "mode", "status", "createdAt", "updatedAt"]
+    },
+    "OnlineAudioChunk": {
+      "title": "OnlineAudioChunk",
+      "description": "Ephemeral live voice packet document under /online_calls/{callId}/audio_chunks/{chunkId}.",
+      "type": "object",
+      "properties": {
+        "senderId": { "type": "string" },
+        "recipientUid": { "type": "string" },
+        "seq": { "type": "integer" },
+        "audioBase64": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["senderId", "recipientUid", "seq", "audioBase64", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private authenticated user profile document owned by userId."
+    },
+    "/directory_entries/{entryId}": {
+      "schema": { "$ref": "#/entities/DirectoryEntry" },
+      "description": "Non-PII caller ID and E2EE public key registry keyed by userId."
+    },
+    "/users/{userId}/contacts/{contactId}": {
+      "schema": { "$ref": "#/entities/UserContact" },
+      "description": "Private contacts owned by userId."
+    },
+    "/users/{userId}/call_logs/{logId}": {
+      "schema": { "$ref": "#/entities/CallLogRecord" },
+      "description": "Private call history owned by userId."
+    },
+    "/users/{userId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/UserMessageRecord" },
+      "description": "Private decrypted/synced message backup owned by userId."
+    },
+    "/friendships/{friendshipId}": {
+      "schema": { "$ref": "#/entities/Friendship" },
+      "description": "Friendships readable/deletable by participants, created by requester, accepted by addressee."
+    },
+    "/encrypted_relay/{messageId}": {
+      "schema": { "$ref": "#/entities/EncryptedRelayMessage" },
+      "description": "Temporary zero-knowledge E2EE relay queue deleted immediately upon recipient delivery or after 7 days."
+    },
+    "/online_calls/{callId}": {
+      "schema": { "$ref": "#/entities/OnlineCallSession" },
+      "description": "Real-time online voice/video call signaling sessions scoped to caller and callee."
+    },
+    "/online_calls/{callId}/audio_chunks/{chunkId}": {
+      "schema": { "$ref": "#/entities/OnlineAudioChunk" },
+      "description": "Live voice audio packets exchanged between call participants and deleted after playback."
+    }
+  }
+}

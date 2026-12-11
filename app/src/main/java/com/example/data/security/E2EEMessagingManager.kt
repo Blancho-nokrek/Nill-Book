@@ -10,9 +10,6 @@ import java.security.PrivateKey
 import java.security.PublicKey
 import java.util.concurrent.ConcurrentHashMap
 
-/**
- * Result of attempting to send an encrypted message
- */
 sealed class E2EESendResult {
     data class DeliveredImmediately(
         val messageId: String,
@@ -30,14 +27,6 @@ sealed class E2EESendResult {
     data class Error(val reason: String) : E2EESendResult()
 }
 
-/**
- * Core End-to-End Encryption (E2EE) Messaging Architecture Manager
- * - Manages Device-Local ECDH KeyPairs (NIST P-256)
- * - Performs sender-side AES-256-GCM encryption with recipient's public key
- * - Performs recipient-side decryption with recipient's private key
- * - Handles offline recipient server queueing with strict 7-day TTL and zero-knowledge purging
- * - Stores delivered messages locally on the device
- */
 object E2EEMessagingManager {
 
     private const val TAG = "E2EEMessaging"
@@ -47,61 +36,64 @@ object E2EEMessagingManager {
 
     private var sharedPreferences: SharedPreferences? = null
 
-    // In-memory cache of public keys published by users to the directory
+    // Cache of public keys fetched from Firestore /directory_entries keyed by phone or UID
     private val directoryPublicKeys = ConcurrentHashMap<String, String>()
-
-    // In-memory cache of locally unlocked private keys for active users
     private val localPrivateKeys = ConcurrentHashMap<String, PrivateKey>()
 
     fun initialize(context: Context) {
         sharedPreferences = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     }
 
-    /**
-     * Retrieves or generates a secure EC KeyPair for a user on this device.
-     * The private key is saved in local device SharedPreferences and NEVER shared with the server.
-     * The public key is published to the directory.
-     */
-    fun getOrCreateKeyPairForUser(userPhone: String): KeyPair {
+    fun registerDirectoryPublicKey(identifier: String, publicKeyBase64: String) {
+        if (identifier.isNotBlank() && publicKeyBase64.isNotBlank()) {
+            directoryPublicKeys[identifier] = publicKeyBase64
+        }
+    }
+
+    fun getOrCreatePublicKeyBase64(identifier: String): String {
+        val kp = getOrCreateKeyPairForUser(identifier)
+        return CryptoUtils.encodePublicKey(kp.public)
+    }
+
+    fun getOrCreateKeyPairForUser(identifier: String): KeyPair {
+        val safeKey = identifier.ifBlank { "default_user" }
         val prefs = sharedPreferences
-        val storedPriv = prefs?.getString(KEY_PREFIX_PRIV + userPhone, null)
-        val storedPub = prefs?.getString(KEY_PREFIX_PUB + userPhone, null)
+        val storedPriv = prefs?.getString(KEY_PREFIX_PRIV + safeKey, null)
+        val storedPub = prefs?.getString(KEY_PREFIX_PUB + safeKey, null)
 
         if (storedPriv != null && storedPub != null) {
             try {
                 val priv = CryptoUtils.decodePrivateKey(storedPriv)
                 val pub = CryptoUtils.decodePublicKey(storedPub)
-                directoryPublicKeys[userPhone] = storedPub
-                localPrivateKeys[userPhone] = priv
+                directoryPublicKeys[safeKey] = storedPub
+                localPrivateKeys[safeKey] = priv
                 return KeyPair(pub, priv)
             } catch (e: Exception) {
-                Log.w(TAG, "Regenerating corrupted keypair for $userPhone: ${e.message}")
+                Log.w(TAG, "Regenerating corrupted keypair for $safeKey: ${e.message}")
             }
         }
 
-        // Generate pristine EC P-256 KeyPair
         val keyPair = CryptoUtils.generateECKeyPair()
         val pubBase64 = CryptoUtils.encodePublicKey(keyPair.public)
         val privBase64 = CryptoUtils.encodePrivateKey(keyPair.private)
 
         prefs?.edit()
-            ?.putString(KEY_PREFIX_PRIV + userPhone, privBase64)
-            ?.putString(KEY_PREFIX_PUB + userPhone, pubBase64)
+            ?.putString(KEY_PREFIX_PRIV + safeKey, privBase64)
+            ?.putString(KEY_PREFIX_PUB + safeKey, pubBase64)
             ?.apply()
 
-        directoryPublicKeys[userPhone] = pubBase64
-        localPrivateKeys[userPhone] = keyPair.private
+        directoryPublicKeys[safeKey] = pubBase64
+        localPrivateKeys[safeKey] = keyPair.private
         return keyPair
     }
 
-    /**
-     * Look up the recipient's public key from the centralized directory.
-     */
-    fun getRecipientPublicKey(recipientPhone: String): PublicKey? {
-        val pubBase64 = directoryPublicKeys[recipientPhone] ?: run {
-            // If user isn't in cache, generate/retrieve their directory key
-            getOrCreateKeyPairForUser(recipientPhone).public.let { CryptoUtils.encodePublicKey(it) }
-        }
+    fun getRecipientPublicKey(recipientPhone: String, recipientUid: String? = null): PublicKey? {
+        val pubBase64 = directoryPublicKeys[recipientPhone]
+            ?: recipientUid?.let { directoryPublicKeys[it] }
+            ?: run {
+                // Local fallback keypair for peer/group encryption if directory key isn't synced yet
+                CryptoUtils.encodePublicKey(getOrCreateKeyPairForUser(recipientPhone).public)
+            }
         return try {
             CryptoUtils.decodePublicKey(pubBase64)
         } catch (e: Exception) {
@@ -110,16 +102,6 @@ object E2EEMessagingManager {
         }
     }
 
-    /**
-     * Encrypts and transmits a private message from sender to recipient.
-     *
-     * Privacy Guarantees:
-     * - End-to-End Encrypted via ECDH (P-256) + AES-256-GCM.
-     * - Server NEVER possesses the plaintext or private keys.
-     * - If recipient is online, delivered immediately and removed from server relay.
-     * - If recipient is offline, envelope is held in server queue for max 7 days.
-     * - Stored permanently ONLY in the user's local device storage.
-     */
     fun sendE2EEMessage(
         sender: User,
         recipientPhone: String,
@@ -129,43 +111,38 @@ object E2EEMessagingManager {
         attachmentType: String? = null,
         audioDuration: Int? = null,
         replyToText: String? = null,
-        isRecipientOnline: Boolean = true
+        isRecipientOnline: Boolean = true,
+        recipientUid: String? = null
     ): E2EESendResult {
         try {
-            // 1. Get sender's private key (device-local)
-            val senderKeyPair = getOrCreateKeyPairForUser(sender.phone)
+            val keyOwner = sender.id.ifBlank { sender.phone }
+            val senderKeyPair = getOrCreateKeyPairForUser(keyOwner)
             val senderPriv = senderKeyPair.private
 
-            // 2. Fetch recipient's public key from directory
-            val recipientPub = getRecipientPublicKey(recipientPhone)
-                ?: return E2EESendResult.Error("Recipient public key not found in directory")
+            val recipientPub = getRecipientPublicKey(recipientPhone, recipientUid)
+                ?: return E2EESendResult.Error("Recipient public key not found")
 
-            // 3. Compute ECDH shared secret
             val sharedSecret = CryptoUtils.computeSharedSecret(senderPriv, recipientPub)
-
-            // 4. Derive 256-bit AES key using SHA-256
             val aesKey = CryptoUtils.deriveAesKey(sharedSecret)
 
-            // 5. Serialize message payload into JSON
             val payloadObj = JSONObject().apply {
                 put("text", plaintext)
                 put("timestamp", System.currentTimeMillis())
                 put("senderName", sender.name)
+                put("senderPhone", sender.phone)
                 put("attachmentUrl", attachmentUrl ?: "")
                 put("attachmentType", attachmentType ?: "")
                 put("audioDuration", audioDuration ?: 0)
                 put("replyToText", replyToText ?: "")
             }
 
-            // 6. Encrypt with AES-256-GCM (random 12-byte IV + 128-bit auth tag)
             val (ivBase64, ciphertextBase64) = CryptoUtils.encryptString(payloadObj.toString(), aesKey)
             val senderPubBase64 = CryptoUtils.encodePublicKey(senderKeyPair.public)
 
-            // 7. Assemble EncryptedMessageEnvelope (Zero-Knowledge for server)
             val envelope = EncryptedMessageEnvelope(
                 senderId = sender.id,
                 senderPhone = sender.phone,
-                recipientId = recipientPhone,
+                recipientId = recipientUid ?: recipientPhone,
                 recipientPhone = recipientPhone,
                 senderPublicKeyBase64 = senderPubBase64,
                 ivBase64 = ivBase64,
@@ -174,14 +151,13 @@ object E2EEMessagingManager {
                 expiresAt = System.currentTimeMillis() + ServerMessageRelayQueue.MAX_RETENTION_TTL_MS
             )
 
-            // 8. Create local ChatMessage for sender's device storage
             val localMessage = ChatMessage(
                 id = envelope.messageId,
                 text = plaintext,
                 timestamp = "Just now",
                 isFromMe = true,
                 channel = MessageChannel.INTERNET,
-                status = if (isRecipientOnline) MessageDeliveryStatus.DELIVERED else MessageDeliveryStatus.SENT,
+                status = if (isRecipientOnline) MessageDeliveryStatus.SENT else MessageDeliveryStatus.SENDING,
                 attachmentUrl = attachmentUrl,
                 attachmentType = attachmentType,
                 audioDurationSeconds = audioDuration,
@@ -190,30 +166,19 @@ object E2EEMessagingManager {
                 encryptionAlgorithm = "AES-256-GCM / ECDH-P256"
             )
 
-            // 9. Delivery Routing
-            return if (isRecipientOnline) {
-                // Online delivery: relay to recipient device
-                val delivered = deliverEnvelopeToRecipientDevice(envelope)
-                if (delivered) {
-                    // Immediate purge from server relay queue
-                    ServerMessageRelayQueue.acknowledgeDelivery(envelope.messageId)
-                    E2EESendResult.DeliveredImmediately(envelope.messageId, localMessage, envelope)
-                } else {
-                    // Fallback to offline queue
-                    ServerMessageRelayQueue.enqueueEnvelope(envelope)
-                    E2EESendResult.QueuedOnServerForOfflineRecipient(
-                        envelope.messageId,
-                        localMessage.copy(status = MessageDeliveryStatus.SENT),
-                        envelope,
-                        envelope.expiresAt
-                    )
-                }
-            } else {
-                // Offline recipient: store temporarily on server queue (max 7 days TTL)
+            return if (recipientUid != null) {
                 ServerMessageRelayQueue.enqueueEnvelope(envelope)
                 E2EESendResult.QueuedOnServerForOfflineRecipient(
                     envelope.messageId,
-                    localMessage.copy(status = MessageDeliveryStatus.SENT),
+                    localMessage,
+                    envelope,
+                    envelope.expiresAt
+                )
+            } else {
+                ServerMessageRelayQueue.enqueueEnvelope(envelope)
+                E2EESendResult.QueuedOnServerForOfflineRecipient(
+                    envelope.messageId,
+                    localMessage,
                     envelope,
                     envelope.expiresAt
                 )
@@ -224,32 +189,22 @@ object E2EEMessagingManager {
         }
     }
 
-    /**
-     * Decrypts an incoming encrypted message envelope on the recipient's device.
-     */
     fun decryptEnvelopeOnDevice(
         envelope: EncryptedMessageEnvelope,
-        recipientPhone: String
+        recipientIdentifier: String
     ): ChatMessage? {
         try {
-            // 1. Get recipient's local private key
-            val recipientKeyPair = getOrCreateKeyPairForUser(recipientPhone)
+            val recipientKeyPair = getOrCreateKeyPairForUser(recipientIdentifier)
             val recipientPriv = recipientKeyPair.private
-
-            // 2. Decode sender's public key from envelope
             val senderPub = CryptoUtils.decodePublicKey(envelope.senderPublicKeyBase64)
-
-            // 3. Compute ECDH shared secret
             val sharedSecret = CryptoUtils.computeSharedSecret(recipientPriv, senderPub)
-
-            // 4. Derive AES-256 key
             val aesKey = CryptoUtils.deriveAesKey(sharedSecret)
 
-            // 5. Decrypt ciphertext & verify 128-bit GCM authentication tag
             val decryptedJson = CryptoUtils.decryptString(envelope.ciphertextBase64, envelope.ivBase64, aesKey)
             val payload = JSONObject(decryptedJson)
 
             val text = payload.optString("text", "")
+            val senderPhone = payload.optString("senderPhone").takeIf { it.isNotBlank() } ?: envelope.senderPhone
             val attachmentUrl = payload.optString("attachmentUrl").takeIf { it.isNotEmpty() }
             val attachmentType = payload.optString("attachmentType").takeIf { it.isNotEmpty() }
             val audioDuration = payload.optInt("audioDuration", 0).takeIf { it > 0 }
@@ -261,42 +216,28 @@ object E2EEMessagingManager {
                 timestamp = "Just now",
                 isFromMe = false,
                 channel = MessageChannel.INTERNET,
-                status = MessageDeliveryStatus.READ,
+                status = MessageDeliveryStatus.DELIVERED,
                 attachmentUrl = attachmentUrl,
                 attachmentType = attachmentType,
                 audioDurationSeconds = audioDuration,
                 replyToText = replyToText,
+                replyToSender = senderPhone,
                 isEncrypted = true,
                 encryptionAlgorithm = "AES-256-GCM / ECDH-P256"
             )
         } catch (e: Exception) {
-            Log.e(TAG, "Decryption failure (invalid tag or tampering): ${e.message}", e)
+            Log.e(TAG, "Decryption failure (invalid key/tag): ${e.message}")
             return null
         }
     }
 
-    /**
-     * Simulated network delivery to recipient's active device session.
-     */
-    private fun deliverEnvelopeToRecipientDevice(envelope: EncryptedMessageEnvelope): Boolean {
-        // Recipient decrypts and writes to their local message store
-        val decrypted = decryptEnvelopeOnDevice(envelope, envelope.recipientPhone)
-        return decrypted != null
-    }
-
-    /**
-     * When an offline recipient reconnects, poll their pending envelopes from server,
-     * decrypt them on the device, store them locally, and immediately delete them from server.
-     */
-    fun syncPendingOfflineMessages(recipientPhone: String): List<ChatMessage> {
-        val pending = ServerMessageRelayQueue.getPendingEnvelopesForRecipient(recipientPhone)
+    fun syncPendingOfflineMessages(recipientIdentifier: String): List<ChatMessage> {
+        val pending = ServerMessageRelayQueue.getPendingEnvelopesForRecipient(recipientIdentifier)
         val decryptedList = mutableListOf<ChatMessage>()
-
         for (envelope in pending) {
-            val decrypted = decryptEnvelopeOnDevice(envelope, recipientPhone)
+            val decrypted = decryptEnvelopeOnDevice(envelope, recipientIdentifier)
             if (decrypted != null) {
                 decryptedList.add(decrypted)
-                // RULE: Immediately delete from server queue upon receipt
                 ServerMessageRelayQueue.acknowledgeDelivery(envelope.messageId)
             }
         }

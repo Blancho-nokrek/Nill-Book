@@ -1,7 +1,9 @@
 package com.example.ui.screens
 
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -25,20 +27,43 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.data.*
 import com.example.ui.components.ProfileAvatarPlaceholder
+import com.example.ui.components.rememberDirectCallInvoker
 import com.example.ui.theme.*
+
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.ui.platform.LocalContext
 
 @Composable
 fun CallsScreen(
     onTriggerCall: (name: String, phone: String) -> Unit,
     onOpenChat: (phone: String, name: String) -> Unit,
     onViewProfile: (phoneOrId: String) -> Unit,
+    initialDialNumber: String? = null,
+    onClearInitialDial: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
+    val context = LocalContext.current
     val callLogs by NillBookRepository.callLogs.collectAsState()
+    val directCallInvoker = rememberDirectCallInvoker()
     var selectedFilter by remember { mutableStateOf("ALL") }
     var showClearDialog by remember { mutableStateOf(false) }
     var showDialpad by remember { mutableStateOf(false) }
     var dialDigits by remember { mutableStateOf("") }
+    var isDefaultDialer by remember { mutableStateOf(com.example.telecom.CellularCallManager.isDefaultDialer(context)) }
+    val dialerRoleLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) {
+        isDefaultDialer = com.example.telecom.CellularCallManager.isDefaultDialer(context)
+    }
+
+    LaunchedEffect(initialDialNumber) {
+        if (!initialDialNumber.isNullOrBlank()) {
+            dialDigits = DirectCommunicationHelper.sanitizeDialNumber(initialDialNumber)
+            showDialpad = true
+            onClearInitialDial()
+        }
+    }
 
     val filteredLogs = remember(callLogs, selectedFilter) {
         when (selectedFilter) {
@@ -81,15 +106,32 @@ fun CallsScreen(
                         fontWeight = FontWeight.Bold
                     )
 
-                    if (callLogs.isNotEmpty()) {
-                        TextButton(
-                            onClick = { showClearDialog = true },
-                            colors = ButtonDefaults.textButtonColors(contentColor = Red400),
-                            modifier = Modifier.testTag("clear_calls_btn")
-                        ) {
-                            Icon(Icons.Default.DeleteOutline, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text(LanguageManager.t("clear_history"), fontSize = 12.sp)
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        if (!isDefaultDialer) {
+                            TextButton(
+                                onClick = {
+                                    com.example.telecom.CellularCallManager
+                                        .createRequestDefaultDialerIntent(context)
+                                        ?.let { dialerRoleLauncher.launch(it) }
+                                },
+                                colors = ButtonDefaults.textButtonColors(contentColor = Emerald400),
+                                modifier = Modifier.testTag("calls_enable_inapp_phone_btn")
+                            ) {
+                                Icon(Icons.Default.PhoneInTalk, contentDescription = null, modifier = Modifier.size(15.dp))
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("In-App Calls", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                        if (callLogs.isNotEmpty()) {
+                            TextButton(
+                                onClick = { showClearDialog = true },
+                                colors = ButtonDefaults.textButtonColors(contentColor = Red400),
+                                modifier = Modifier.testTag("clear_calls_btn")
+                            ) {
+                                Icon(Icons.Default.DeleteOutline, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text(LanguageManager.t("clear_history"), fontSize = 12.sp)
+                            }
                         }
                     }
                 }
@@ -232,6 +274,20 @@ fun CallsScreen(
                         horizontalArrangement = Arrangement.Center,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
+                        Surface(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable { dialDigits += "+" },
+                            color = Slate800
+                        ) {
+                            Text(
+                                text = "+",
+                                color = Cyan400,
+                                fontSize = 18.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                            )
+                        }
                         Text(
                             text = dialDigits.ifEmpty { "Enter phone number" },
                             color = if (dialDigits.isEmpty()) Slate600 else Color.White,
@@ -258,6 +314,7 @@ fun CallsScreen(
                         listOf("*" to "", "0" to "+", "#" to "")
                     )
 
+                    @OptIn(ExperimentalFoundationApi::class)
                     keys.forEach { row ->
                         Row(
                             modifier = Modifier
@@ -270,13 +327,14 @@ fun CallsScreen(
                                     modifier = Modifier
                                         .size(62.dp, 48.dp)
                                         .clip(RoundedCornerShape(10.dp))
-                                        .clickable {
-                                            if (digit == "0" && dialDigits.isEmpty()) {
-                                                dialDigits += "+"
-                                            } else {
-                                                dialDigits += digit
+                                        .combinedClickable(
+                                            onClick = { dialDigits += digit },
+                                            onLongClick = {
+                                                if (digit == "0") {
+                                                    dialDigits += "+"
+                                                }
                                             }
-                                        },
+                                        ),
                                     color = Slate800,
                                     border = androidx.compose.foundation.BorderStroke(0.5.dp, Slate700)
                                 ) {
@@ -297,26 +355,51 @@ fun CallsScreen(
 
                     Spacer(modifier = Modifier.height(14.dp))
 
-                    // Prominent Call Button
-                    Button(
-                        onClick = {
-                            if (dialDigits.isNotBlank()) {
-                                val target = dialDigits
-                                showDialpad = false
-                                dialDigits = ""
-                                onTriggerCall("Dialed Call", target)
-                            }
-                        },
-                        colors = ButtonDefaults.buttonColors(containerColor = Cyan400, contentColor = Slate950),
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(48.dp)
-                            .testTag("dialer_call_action_btn")
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Icon(Icons.Default.Call, contentDescription = null, modifier = Modifier.size(20.dp))
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text("Call", fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                        Button(
+                            onClick = {
+                                val target = dialDigits.trim()
+                                if (target.isNotBlank()) {
+                                    showDialpad = false
+                                    dialDigits = ""
+                                    directCallInvoker("Dialed Call", target, "SIM 1")
+                                }
+                            },
+                            enabled = dialDigits.isNotBlank(),
+                            colors = ButtonDefaults.buttonColors(containerColor = Emerald400, contentColor = Slate950),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("dialer_direct_call_btn")
+                        ) {
+                            Icon(Icons.Default.Call, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Call Now", fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                        }
+
+                        OutlinedButton(
+                            onClick = {
+                                val target = dialDigits.trim()
+                                if (target.isNotBlank()) {
+                                    showDialpad = false
+                                    dialDigits = ""
+                                    onTriggerCall("Dialed Call", target)
+                                }
+                            },
+                            enabled = dialDigits.isNotBlank(),
+                            shape = RoundedCornerShape(12.dp),
+                            border = androidx.compose.foundation.BorderStroke(1.dp, Cyan400),
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = Cyan400),
+                            modifier = Modifier
+                                .height(48.dp)
+                                .testTag("dialer_call_action_btn")
+                        ) {
+                            Text("Options", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                        }
                     }
                 }
             },

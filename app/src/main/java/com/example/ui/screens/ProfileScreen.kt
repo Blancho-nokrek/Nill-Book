@@ -1,7 +1,8 @@
 package com.example.ui.screens
 
-import android.content.Intent
+import android.Manifest
 import android.net.Uri
+import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -34,6 +35,7 @@ import coil.compose.AsyncImage
 import com.example.data.*
 import com.example.ui.components.ProfileAvatarPlaceholder
 import com.example.ui.components.SmartCallOptionDialog
+import com.example.ui.components.rememberDirectCallInvoker
 import com.example.ui.theme.*
 
 @Composable
@@ -524,6 +526,171 @@ fun ProfileScreen(
                         }
                     }
                 }
+
+                // In-App Calling & Notification Controls
+                item {
+                    var isDefaultDialer by remember {
+                        mutableStateOf(com.example.telecom.CellularCallManager.isDefaultDialer(context))
+                    }
+                    var notifAllowed by remember {
+                        mutableStateOf(NotificationHelper.hasNotificationPermission(context))
+                    }
+                    val dialerRoleLauncher = rememberLauncherForActivityResult(
+                        contract = ActivityResultContracts.StartActivityForResult()
+                    ) {
+                        isDefaultDialer = com.example.telecom.CellularCallManager.isDefaultDialer(context)
+                        toastMessage = if (isDefaultDialer) {
+                            "NillBook is now your Phone App! SIM calls will stay inside the app."
+                        } else {
+                            "You can enable In-App Calling anytime from here."
+                        }
+                    }
+                    val notifPermLauncher = rememberLauncherForActivityResult(
+                        contract = ActivityResultContracts.RequestPermission()
+                    ) {
+                        notifAllowed = NotificationHelper.hasNotificationPermission(context)
+                    }
+
+                    Card(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("profile_telecom_notif_card"),
+                        colors = CardDefaults.cardColors(containerColor = Slate900),
+                        shape = RoundedCornerShape(16.dp),
+                        border = CardDefaults.outlinedCardBorder().copy(
+                            brush = androidx.compose.ui.graphics.SolidColor(Slate800)
+                        )
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            Text(
+                                text = "IN-APP CALLING & NOTIFICATIONS",
+                                color = Emerald400,
+                                fontSize = 11.sp,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Bold,
+                                letterSpacing = 1.sp
+                            )
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "In-App SIM Call Screen",
+                                        color = Color.White,
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 14.sp
+                                    )
+                                    Text(
+                                        text = if (isDefaultDialer) {
+                                            "Active — cellular calls stay inside NillBook UI."
+                                        } else {
+                                            "Set NillBook as Phone App to handle SIM calls inside app."
+                                        },
+                                        color = if (isDefaultDialer) Emerald400 else Slate400,
+                                        fontSize = 12.sp
+                                    )
+                                }
+                                Spacer(modifier = Modifier.width(10.dp))
+                                if (isDefaultDialer) {
+                                    Surface(
+                                        color = Emerald400.copy(alpha = 0.16f),
+                                        shape = RoundedCornerShape(8.dp)
+                                    ) {
+                                        Text(
+                                            "Active",
+                                            color = Emerald400,
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                                        )
+                                    }
+                                } else {
+                                    Button(
+                                        onClick = {
+                                            val roleIntent = com.example.telecom.CellularCallManager
+                                                .createRequestDefaultDialerIntent(context)
+                                            if (roleIntent != null) {
+                                                dialerRoleLauncher.launch(roleIntent)
+                                            }
+                                        },
+                                        colors = ButtonDefaults.buttonColors(containerColor = Emerald400, contentColor = Slate950),
+                                        shape = RoundedCornerShape(8.dp),
+                                        modifier = Modifier.testTag("enable_inapp_calling_btn")
+                                    ) {
+                                        Text("Enable", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                    }
+                                }
+                            }
+
+                            HorizontalDivider(color = Slate800)
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "System Notifications",
+                                        color = Color.White,
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 14.sp
+                                    )
+                                    Text(
+                                        text = if (notifAllowed) {
+                                            "Visible in Android status bar for messages, calls & requests."
+                                        } else {
+                                            "Notification permission is blocked — tap Enable to allow."
+                                        },
+                                        color = if (notifAllowed) Cyan400 else Amber400,
+                                        fontSize = 12.sp
+                                    )
+                                }
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    if (!notifAllowed) {
+                                        Button(
+                                            onClick = {
+                                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                                    notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                                } else {
+                                                    NotificationHelper.openNotificationSettings(context)
+                                                }
+                                            },
+                                            colors = ButtonDefaults.buttonColors(containerColor = Amber400, contentColor = Slate950),
+                                            shape = RoundedCornerShape(8.dp)
+                                        ) {
+                                            Text("Allow", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                        }
+                                    } else {
+                                        OutlinedButton(
+                                            onClick = {
+                                                NotificationHelper.showNotification(
+                                                    context = context,
+                                                    title = "NillBook Notifications Active",
+                                                    message = "Calls, encrypted chats, SMS & friend alerts will appear here.",
+                                                    channelId = NotificationHelper.CHANNEL_MESSAGES,
+                                                    navTarget = "MESSAGES"
+                                                )
+                                                toastMessage = "Test notification sent!"
+                                            },
+                                            shape = RoundedCornerShape(8.dp),
+                                            colors = ButtonDefaults.outlinedButtonColors(contentColor = Cyan400)
+                                        ) {
+                                            Text("Test Alert", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
 
             // Privacy & Account Controls
@@ -610,7 +777,7 @@ fun ProfileScreen(
                         }
 
                         OutlinedButton(
-                            onClick = { NillBookRepository.logout() },
+                            onClick = { NillBookRepository.logout(context) },
                             shape = RoundedCornerShape(10.dp),
                             colors = ButtonDefaults.outlinedButtonColors(contentColor = Red400),
                             modifier = Modifier.weight(1f)
@@ -624,6 +791,7 @@ fun ProfileScreen(
     }
 
     // Smart Call Dialog
+    val directCallInvoker = rememberDirectCallInvoker()
     callDialogTarget?.let { (name, phone) ->
         SmartCallOptionDialog(
             contactName = name,
@@ -637,8 +805,7 @@ fun ProfileScreen(
                 NillBookRepository.startInternetCall(name, phone, CallMode.INTERNET_VIDEO)
             },
             onSimCall = { simSlot ->
-                NillBookRepository.recordCall(name, phone, CallType.OUTGOING, CallMode.SIM_CARRIER, simSlot)
-                context.startActivity(Intent(Intent.ACTION_DIAL, Uri.parse("tel:$phone")))
+                directCallInvoker(name, phone, simSlot)
             }
         )
     }
@@ -965,6 +1132,67 @@ fun ProfileSettingsDialog(
                                 onToast(if (checked) "Switched to Online Mode" else "Switched to Offline SIM Mode")
                             }
                         )
+                    }
+
+                    // In-App Calling & System Notification Controls
+                    item {
+                        var isDialerActive by remember {
+                            mutableStateOf(com.example.telecom.CellularCallManager.isDefaultDialer(context))
+                        }
+                        val roleLauncher = rememberLauncherForActivityResult(
+                            contract = ActivityResultContracts.StartActivityForResult()
+                        ) {
+                            isDialerActive = com.example.telecom.CellularCallManager.isDefaultDialer(context)
+                            if (isDialerActive) onToast("NillBook In-App Calling enabled!")
+                        }
+                        Text("CALLING & NOTIFICATIONS", color = Cyan400, fontSize = 11.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold)
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Card(
+                            colors = CardDefaults.cardColors(containerColor = Slate950),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text("In-App SIM Call Screen", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                                        Text(
+                                            if (isDialerActive) "Default Phone App Active" else "Handle SIM calls inside NillBook",
+                                            color = if (isDialerActive) Emerald400 else Slate400,
+                                            fontSize = 11.sp
+                                        )
+                                    }
+                                    TextButton(
+                                        enabled = !isDialerActive,
+                                        onClick = {
+                                            com.example.telecom.CellularCallManager
+                                                .createRequestDefaultDialerIntent(context)
+                                                ?.let { roleLauncher.launch(it) }
+                                        }
+                                    ) {
+                                        Text(if (isDialerActive) "Active" else "Enable", color = Emerald400, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                    }
+                                }
+                                HorizontalDivider(color = Slate800)
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text("Notification Channels", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                                        Text("Manage Android sound & banner settings", color = Slate400, fontSize = 11.sp)
+                                    }
+                                    TextButton(onClick = { NotificationHelper.openNotificationSettings(context) }) {
+                                        Text("Configure", color = Cyan400, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                    }
+                                }
+                            }
+                        }
                     }
 
                     // Privacy & Caller ID

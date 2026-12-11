@@ -1,6 +1,7 @@
 package com.example.ui.screens
 
-import android.content.Intent
+import android.Manifest
+import android.content.pm.PackageManager
 import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -12,6 +13,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
@@ -35,10 +37,12 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
 import coil.compose.AsyncImage
 import com.example.data.*
 import com.example.ui.components.ProfileAvatarPlaceholder
 import com.example.ui.components.SmartCallOptionDialog
+import com.example.ui.components.rememberDirectCallInvoker
 import com.example.ui.theme.*
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -55,6 +59,7 @@ fun MessagesScreen(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
+    val directCallInvoker = rememberDirectCallInvoker()
     val isOnline by NillBookRepository.isOnline.collectAsState()
     val conversations by NillBookRepository.conversations.collectAsState()
     val contacts by NillBookRepository.userContacts.collectAsState()
@@ -64,7 +69,7 @@ fun MessagesScreen(
     var activeConversationName by remember(initialName, initialPhone) { mutableStateOf(initialName ?: initialPhone ?: "Contact") }
     var showNewChatDialog by remember { mutableStateOf(false) }
     var showCreateGroupDialog by remember { mutableStateOf(false) }
-    var selectedFilter by remember { mutableStateOf("ALL") } // "ALL", "GROUPS", "UNREAD"
+    var selectedFilter by remember { mutableStateOf("ALL") } // "ALL", "ONLINE", "SIM_SMS", "GROUPS", "UNREAD"
 
     // Call dialog state
     var callDialogTarget by remember { mutableStateOf<Pair<String, String>?>(null) }
@@ -85,11 +90,17 @@ fun MessagesScreen(
     // Filter conversations
     val filteredConversations = remember(conversations, searchQuery, selectedFilter) {
         val q = searchQuery.trim().lowercase()
-        var list = conversations
-        if (selectedFilter == "GROUPS") {
-            list = list.filter { it.isGroup }
-        } else if (selectedFilter == "UNREAD") {
-            list = list.filter { it.unreadCount > 0 }
+        val list = when (selectedFilter) {
+            "ONLINE" -> conversations.filter { conv ->
+                !conv.isGroup && (conv.messages.any { it.channel == MessageChannel.INTERNET } || NillBookRepository.isUserRegistered(conv.phone))
+            }
+            "SIM_SMS" -> conversations.filter { conv ->
+                conv.messages.any { it.channel == MessageChannel.SMS || it.channel == MessageChannel.MMS } ||
+                    (!conv.isGroup && !NillBookRepository.isUserRegistered(conv.phone))
+            }
+            "GROUPS" -> conversations.filter { it.isGroup }
+            "UNREAD" -> conversations.filter { it.unreadCount > 0 }
+            else -> conversations
         }
 
         if (q.isEmpty()) list
@@ -129,11 +140,17 @@ fun MessagesScreen(
             .background(Slate950)
     ) {
         if (activeConversationPhone != null) {
+            val preferredChannel = when (selectedFilter) {
+                "SIM_SMS" -> MessageChannel.SMS
+                "ONLINE" -> if (isOnline) MessageChannel.INTERNET else MessageChannel.SMS
+                else -> null
+            }
             ChatDetailView(
                 contactName = activeConversationName,
                 phone = activeConversationPhone!!,
                 messages = activeConversation?.messages ?: emptyList(),
                 isOnline = isOnline,
+                preferredChannel = preferredChannel,
                 onBack = {
                     activeConversationPhone = null
                     onClearTarget?.invoke()
@@ -194,23 +211,28 @@ fun MessagesScreen(
 
                     Spacer(modifier = Modifier.height(8.dp))
 
-                    // Pinned Quick Filter Chips (All, Pinned, Unread)
-                    Row(
+                    // Pinned Section Filter Chips (All, Online, SIM SMS, Groups, Unread)
+                    LazyRow(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        listOf(
-                            "ALL" to "All",
-                            "GROUPS" to "Groups",
-                            "UNREAD" to "Unread"
-                        ).forEach { (key, label) ->
+                        items(
+                            listOf(
+                                "ALL" to "All",
+                                "ONLINE" to "Online",
+                                "SIM_SMS" to "SIM SMS",
+                                "GROUPS" to "Groups",
+                                "UNREAD" to "Unread"
+                            )
+                        ) { (key, label) ->
                             val isSelected = selectedFilter == key
+                            val activeColor = if (key == "SIM_SMS") Amber400 else Cyan400
                             FilterChip(
                                 selected = isSelected,
                                 onClick = { selectedFilter = key },
                                 label = { Text(label, fontSize = 12.sp, fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal) },
                                 colors = FilterChipDefaults.filterChipColors(
-                                    selectedContainerColor = Cyan400,
+                                    selectedContainerColor = activeColor,
                                     selectedLabelColor = Slate950,
                                     containerColor = Slate900,
                                     labelColor = Slate300
@@ -218,8 +240,9 @@ fun MessagesScreen(
                                 border = FilterChipDefaults.filterChipBorder(
                                     enabled = true,
                                     selected = isSelected,
-                                    borderColor = if (isSelected) Cyan400 else Slate800
-                                )
+                                    borderColor = if (isSelected) activeColor else Slate800
+                                ),
+                                modifier = Modifier.testTag("chat_filter_${key.lowercase()}")
                             )
                         }
                     }
@@ -435,9 +458,7 @@ fun MessagesScreen(
                 NillBookRepository.startInternetCall(targetName, targetPhone, CallMode.INTERNET_VIDEO)
             },
             onSimCall = { simSlot ->
-                NillBookRepository.recordCall(targetName, targetPhone, CallType.OUTGOING, CallMode.SIM_CARRIER, simSlot)
-                val dialIntent = Intent(Intent.ACTION_DIAL, Uri.parse("tel:$targetPhone"))
-                context.startActivity(dialIntent)
+                directCallInvoker(targetName, targetPhone, simSlot)
             }
         )
     }
@@ -463,7 +484,9 @@ fun EnhancedConversationCard(
         colors = CardDefaults.cardColors(containerColor = Slate900.copy(alpha = 0.85f)),
         shape = RoundedCornerShape(14.dp),
         border = CardDefaults.outlinedCardBorder().copy(
-            brush = androidx.compose.ui.graphics.SolidColor(if (conversation.isPinned) Cyan400.copy(alpha = 0.4f) else Slate800)
+            brush = androidx.compose.ui.graphics.SolidColor(
+                if (conversation.unreadCount > 0) Cyan400.copy(alpha = 0.45f) else Slate800
+            )
         )
     ) {
         Row(
@@ -533,8 +556,9 @@ fun EnhancedConversationCard(
                 ) {
                     Text(
                         text = conversation.lastMessage,
-                        color = Slate400,
+                        color = if (conversation.unreadCount > 0) Color.White else Slate400,
                         fontSize = 13.sp,
+                        fontWeight = if (conversation.unreadCount > 0) FontWeight.SemiBold else FontWeight.Normal,
                         maxLines = 1,
                         modifier = Modifier.weight(1f)
                     )
@@ -566,6 +590,7 @@ fun ChatDetailView(
     phone: String,
     messages: List<ChatMessage>,
     isOnline: Boolean,
+    preferredChannel: MessageChannel? = null,
     onBack: () -> Unit,
     onViewProfile: () -> Unit,
     onTriggerCallDialog: () -> Unit,
@@ -580,11 +605,24 @@ fun ChatDetailView(
         phone.startsWith("group_") || NillBookRepository.isUserRegistered(phone)
     }
 
-    // 3 Smart Messaging Options: INTERNET, SMS, MMS (INTERNET only if registered on NillBook)
-    var selectedChannel by remember {
-        mutableStateOf(if (isOnline && isRegisteredContact) MessageChannel.INTERNET else MessageChannel.SMS)
+    // Mark conversation as read ("seen") immediately on open and when incoming messages arrive while viewing
+    LaunchedEffect(phone, messages.size) {
+        NillBookRepository.markConversationAsRead(phone)
     }
 
+    // 3 Smart Messaging Options: INTERNET, SMS, MMS (INTERNET only if registered on NillBook)
+    var selectedChannel by remember(phone, preferredChannel) {
+        val defaultChannel = when {
+            preferredChannel == MessageChannel.SMS -> MessageChannel.SMS
+            preferredChannel == MessageChannel.MMS -> MessageChannel.MMS
+            preferredChannel == MessageChannel.INTERNET && isOnline && isRegisteredContact -> MessageChannel.INTERNET
+            isOnline && isRegisteredContact -> MessageChannel.INTERNET
+            else -> MessageChannel.SMS
+        }
+        mutableStateOf(defaultChannel)
+    }
+
+    var activeBubbleMenuId by remember { mutableStateOf<String?>(null) }
     var replyingToMessage by remember { mutableStateOf<ChatMessage?>(null) }
     var editingMessageId by remember { mutableStateOf<String?>(null) }
     var selectedAttachmentUri by remember { mutableStateOf<String?>(null) }
@@ -608,7 +646,56 @@ fun ChatDetailView(
         }
     }
 
-    // Audio recording simulator ticker
+    // Audio Recording Permission Launcher
+    val micPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            if (AudioVoiceHelper.startRecording(context)) {
+                isRecordingAudio = true
+            } else {
+                toastMessage = "Unable to access microphone"
+            }
+        } else {
+            toastMessage = "Microphone permission required for voice messages"
+        }
+    }
+
+    // Pending SMS text when requesting SEND_SMS permission at runtime
+    var pendingSmsDispatch by remember { mutableStateOf<Pair<String, String?>?>(null) }
+    val smsPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        val pending = pendingSmsDispatch ?: return@rememberLauncherForActivityResult
+        pendingSmsDispatch = null
+        if (granted) {
+            NillBookRepository.sendMessage(
+                phone = phone,
+                contactName = contactName,
+                text = pending.first,
+                channel = selectedChannel,
+                attachmentUrl = pending.second,
+                attachmentType = if (pending.second != null) "image" else null,
+                replyToText = replyingToMessage?.text
+            )
+            inputText = ""
+            NillBookRepository.setActiveDraft("")
+            selectedAttachmentUri = null
+            replyingToMessage = null
+            activeBubbleMenuId = null
+        } else {
+            toastMessage = "SMS permission required to send carrier SMS"
+        }
+    }
+
+    // Real audio recording duration ticker & cleanup on leave
+    DisposableEffect(Unit) {
+        onDispose {
+            AudioVoiceHelper.stopRecording(discard = true)
+            AudioVoiceHelper.stopPlayback()
+        }
+    }
+
     LaunchedEffect(isRecordingAudio) {
         if (isRecordingAudio) {
             audioSeconds = 0
@@ -998,22 +1085,39 @@ fun ChatDetailView(
                             Icon(Icons.Default.AttachFile, contentDescription = "Attach", tint = Slate400, modifier = Modifier.size(20.dp))
                         }
 
-                        // Voice message simulation button
+                        // Real Voice Note Recorder button
                         IconButton(
                             onClick = {
                                 if (isRecordingAudio) {
                                     isRecordingAudio = false
+                                    val recordedPath = AudioVoiceHelper.stopRecording(discard = false)
+                                    val dur = audioSeconds.coerceAtLeast(1)
                                     NillBookRepository.sendMessage(
                                         phone = phone,
                                         contactName = contactName,
                                         text = "",
                                         channel = selectedChannel,
+                                        attachmentUrl = recordedPath,
                                         attachmentType = "audio",
-                                        audioDuration = audioSeconds
+                                        audioDuration = dur
                                     )
-                                    toastMessage = "Voice message sent (${audioSeconds}s)"
+                                    activeBubbleMenuId = null
+                                    replyingToMessage = null
+                                    toastMessage = "Voice message sent (${dur}s)"
                                 } else {
-                                    isRecordingAudio = true
+                                    val hasMic = ContextCompat.checkSelfPermission(
+                                        context,
+                                        Manifest.permission.RECORD_AUDIO
+                                    ) == PackageManager.PERMISSION_GRANTED
+                                    if (hasMic) {
+                                        if (AudioVoiceHelper.startRecording(context)) {
+                                            isRecordingAudio = true
+                                        } else {
+                                            toastMessage = "Microphone unavailable"
+                                        }
+                                    } else {
+                                        micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                    }
                                 }
                             },
                             modifier = Modifier
@@ -1081,6 +1185,14 @@ fun ChatDetailView(
                                     if (editingMessageId != null) {
                                         NillBookRepository.editMessage(phone, editingMessageId!!, inputText)
                                         editingMessageId = null
+                                        inputText = ""
+                                        NillBookRepository.setActiveDraft("")
+                                        selectedAttachmentUri = null
+                                        replyingToMessage = null
+                                        activeBubbleMenuId = null
+                                    } else if (selectedChannel != MessageChannel.INTERNET && !DirectCommunicationHelper.hasSendSmsPermission(context)) {
+                                        pendingSmsDispatch = Pair(inputText, selectedAttachmentUri)
+                                        smsPermissionLauncher.launch(Manifest.permission.SEND_SMS)
                                     } else {
                                         NillBookRepository.sendMessage(
                                             phone = phone,
@@ -1091,14 +1203,15 @@ fun ChatDetailView(
                                             attachmentType = if (selectedAttachmentUri != null) "image" else null,
                                             replyToText = replyingToMessage?.text
                                         )
-                                    }
-                                    inputText = ""
-                                    NillBookRepository.setActiveDraft("")
-                                    selectedAttachmentUri = null
-                                    replyingToMessage = null
-                                    scope.launch {
-                                        if (messages.isNotEmpty()) {
-                                            listState.animateScrollToItem(messages.size - 1)
+                                        inputText = ""
+                                        NillBookRepository.setActiveDraft("")
+                                        selectedAttachmentUri = null
+                                        replyingToMessage = null
+                                        activeBubbleMenuId = null
+                                        scope.launch {
+                                            if (messages.isNotEmpty()) {
+                                                listState.animateScrollToItem(messages.size - 1)
+                                            }
                                         }
                                     }
                                 }
@@ -1168,18 +1281,29 @@ fun ChatDetailView(
                 items(messages, key = { it.id }) { msg ->
                     InteractiveMessageBubble(
                         message = msg,
-                        onReply = { replyingToMessage = msg },
+                        showEmojiBar = activeBubbleMenuId == msg.id,
+                        onToggleEmojiBar = {
+                            activeBubbleMenuId = if (activeBubbleMenuId == msg.id) null else msg.id
+                        },
+                        onCloseEmojiBar = { activeBubbleMenuId = null },
+                        onReply = {
+                            replyingToMessage = msg
+                            activeBubbleMenuId = null
+                        },
                         onEdit = {
                             if (msg.isFromMe) {
                                 editingMessageId = msg.id
                                 inputText = msg.text
+                                activeBubbleMenuId = null
                             }
                         },
                         onDelete = {
                             NillBookRepository.deleteMessage(phone, msg.id)
+                            activeBubbleMenuId = null
                         },
                         onToggleReaction = { emoji ->
                             NillBookRepository.toggleReaction(phone, msg.id, emoji)
+                            activeBubbleMenuId = null
                         }
                     )
                 }
@@ -1233,13 +1357,15 @@ fun ChatDetailView(
 @Composable
 fun InteractiveMessageBubble(
     message: ChatMessage,
+    showEmojiBar: Boolean,
+    onToggleEmojiBar: () -> Unit,
+    onCloseEmojiBar: () -> Unit,
     onReply: () -> Unit,
     onEdit: () -> Unit,
     onDelete: () -> Unit,
     onToggleReaction: (String) -> Unit
 ) {
     val isMe = message.isFromMe
-    var showEmojiBar by remember { mutableStateOf(false) }
 
     Column(
         modifier = Modifier.fillMaxWidth(),
@@ -1265,17 +1391,17 @@ fun InteractiveMessageBubble(
                                 .clip(CircleShape)
                                 .clickable {
                                     onToggleReaction(emoji)
-                                    showEmojiBar = false
+                                    onCloseEmojiBar()
                                 }
                                 .padding(4.dp)
                         )
                     }
                     if (isMe) {
-                        IconButton(onClick = { onEdit(); showEmojiBar = false }, modifier = Modifier.size(24.dp)) {
+                        IconButton(onClick = { onEdit(); onCloseEmojiBar() }, modifier = Modifier.size(24.dp)) {
                             Icon(Icons.Default.Edit, contentDescription = "Edit", tint = Slate400, modifier = Modifier.size(14.dp))
                         }
                     }
-                    IconButton(onClick = { onDelete(); showEmojiBar = false }, modifier = Modifier.size(24.dp)) {
+                    IconButton(onClick = { onDelete(); onCloseEmojiBar() }, modifier = Modifier.size(24.dp)) {
                         Icon(Icons.Default.Delete, contentDescription = "Delete", tint = Red400, modifier = Modifier.size(14.dp))
                     }
                 }
@@ -1298,7 +1424,7 @@ fun InteractiveMessageBubble(
             ),
             modifier = Modifier
                 .widthIn(max = 290.dp)
-                .clickable { showEmojiBar = !showEmojiBar }
+                .clickable { onToggleEmojiBar() }
         ) {
             Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
                 // Reply quote if present
@@ -1320,8 +1446,41 @@ fun InteractiveMessageBubble(
                     }
                 }
 
-                // Media picture preview if present
-                if (!message.attachmentUrl.isNullOrBlank()) {
+                // Media picture preview or playable audio voice note
+                if (message.attachmentType == "audio" && !message.attachmentUrl.isNullOrBlank()) {
+                    val playingId by AudioVoiceHelper.playingMessageId.collectAsState()
+                    val isPlaying = playingId == message.id
+                    Surface(
+                        color = Slate950.copy(alpha = 0.65f),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = 6.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable {
+                                AudioVoiceHelper.togglePlayback(message.id, message.attachmentUrl)
+                            }
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = if (isPlaying) Icons.Default.StopCircle else Icons.Default.PlayCircle,
+                                contentDescription = if (isPlaying) "Stop voice note" else "Play voice note",
+                                tint = Cyan400,
+                                modifier = Modifier.size(26.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "Voice Note (${message.audioDurationSeconds ?: 1}s)",
+                                color = Color.White,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    }
+                } else if (!message.attachmentUrl.isNullOrBlank()) {
                     Card(
                         shape = RoundedCornerShape(8.dp),
                         modifier = Modifier

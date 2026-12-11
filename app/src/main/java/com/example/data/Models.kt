@@ -197,7 +197,10 @@ data class ActiveCallState(
     val isSpeakerOn: Boolean = false,
     val isVideoDisabled: Boolean = false,
     val durationSeconds: Int = 0,
-    val isConnected: Boolean = false
+    val isConnected: Boolean = false,
+    val peerUid: String = "",
+    val statusLabel: String = if (isConnected) "Connected" else if (isIncoming) "Incoming Call" else "Calling...",
+    val callError: String? = null
 )
 
 enum class NetworkTransport(val displayName: String) {

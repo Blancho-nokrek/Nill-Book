@@ -30,7 +30,9 @@ import androidx.compose.ui.unit.sp
 import com.example.data.*
 import com.example.ui.components.InitialsAvatar
 import com.example.ui.components.SearchBar
+import com.example.ui.components.rememberDirectCallInvoker
 import com.example.ui.theme.*
+import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -42,6 +44,8 @@ fun SearchScreen(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val directCallInvoker = rememberDirectCallInvoker()
     var searchMode by remember { mutableStateOf("number") } // "number" or "name"
     var selectedCountry by remember { mutableStateOf("BD") }
     var query by remember { mutableStateOf("") }
@@ -57,14 +61,18 @@ fun SearchScreen(
         message = null
 
         if (searchMode == "number") {
-            val result = NillBookRepository.searchByNumber(q, selectedCountry)
-            if (result != null) {
-                searchResults = listOf(result)
-            } else {
-                searchResults = emptyList()
-                val e164 = PhoneUtils.toE164(q, selectedCountry) ?: q
-                message = "No name found for $e164"
+            scope.launch {
+                val result = NillBookRepository.searchByNumberCloud(q, selectedCountry)
+                if (result != null) {
+                    searchResults = listOf(result)
+                } else {
+                    searchResults = emptyList()
+                    val e164 = PhoneUtils.toE164(q, selectedCountry) ?: q
+                    message = "No name found for $e164"
+                }
+                isSearching = false
             }
+            return
         } else {
             if (q.length < 3) {
                 message = "Type at least 3 characters to search by name."
@@ -307,9 +315,7 @@ fun SearchScreen(
                         if (onTriggerCall != null) {
                             onTriggerCall(result.name, result.number)
                         } else {
-                            NillBookRepository.recordCall(result.name, result.number)
-                            val dialIntent = Intent(Intent.ACTION_DIAL, Uri.parse("tel:${result.number}"))
-                            context.startActivity(dialIntent)
+                            directCallInvoker(result.name, result.number, "SIM 1")
                         }
                     }
                 },

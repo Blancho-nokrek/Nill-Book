@@ -1,10 +1,13 @@
 package com.example.ui.screens
 
-import android.content.Intent
-import android.net.Uri
+import android.Manifest
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -31,6 +34,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.data.*
 import com.example.ui.components.ProfileAvatarPlaceholder
+import com.example.ui.components.rememberDirectCallInvoker
 import com.example.ui.theme.*
 
 @Composable
@@ -39,6 +43,7 @@ fun OfflineDashboardScreen(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
+    val directCallInvoker = rememberDirectCallInvoker()
     val networkState by NetworkMonitor.networkState.collectAsState()
     val userContacts by NillBookRepository.userContacts.collectAsState()
     val conversations by NillBookRepository.conversations.collectAsState()
@@ -47,15 +52,35 @@ fun OfflineDashboardScreen(
     val currentUser by NillBookRepository.currentUser.collectAsState()
     val activeDraft by NillBookRepository.activeDraftText.collectAsState()
 
-    var activeOfflineTab by remember { mutableStateOf(OfflineScreen.CONTACTS) }
+    val offlineTabStack = remember { mutableStateListOf(OfflineScreen.CONTACTS) }
+    val activeOfflineTab = offlineTabStack.last()
     var offlineActiveChatPhone by remember { mutableStateOf<String?>(null) }
     var offlineActiveChatName by remember { mutableStateOf<String?>(null) }
 
+    fun pushOfflineTab(tab: OfflineScreen) {
+        if (offlineTabStack.lastOrNull() != tab) {
+            if (offlineTabStack.size >= 25) {
+                offlineTabStack.removeAt(1)
+            }
+            offlineTabStack.add(tab)
+        }
+    }
+
+    fun popOfflineTab() {
+        if (offlineTabStack.size > 1) {
+            offlineTabStack.removeAt(offlineTabStack.lastIndex)
+        }
+    }
+
     val isOfflineChatActive = activeOfflineTab == OfflineScreen.SMS_MMS && !offlineActiveChatPhone.isNullOrBlank()
 
-    BackHandler(enabled = isOfflineChatActive) {
-        offlineActiveChatPhone = null
-        offlineActiveChatName = null
+    BackHandler(enabled = isOfflineChatActive || offlineTabStack.size > 1) {
+        if (isOfflineChatActive) {
+            offlineActiveChatPhone = null
+            offlineActiveChatName = null
+        } else {
+            popOfflineTab()
+        }
     }
 
     // Dialog state for internet-only feature unavailable notice
@@ -66,6 +91,27 @@ fun OfflineDashboardScreen(
 
     // Compose SMS sheet/modal state
     var composingSmsTarget by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var pendingOfflineSms by remember { mutableStateOf<Triple<String, String, String>?>(null) }
+    val sendSmsPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        val pending = pendingOfflineSms
+        pendingOfflineSms = null
+        if (granted && pending != null) {
+            NillBookRepository.sendMessage(
+                contactName = pending.first,
+                phone = pending.second,
+                text = pending.third,
+                channel = MessageChannel.SMS
+            )
+            NillBookRepository.setActiveDraft("")
+            NotificationHelper.showNotification(
+                context,
+                "SMS Sent",
+                "Message dispatched via carrier SIM to ${pending.second}"
+            )
+        }
+    }
 
     Scaffold(
         modifier = modifier.fillMaxSize(),
@@ -84,7 +130,7 @@ fun OfflineDashboardScreen(
                 OfflineBottomBar(
                     currentTab = activeOfflineTab,
                     pendingCount = pendingSyncItems.size,
-                    onTabSelected = { activeOfflineTab = it }
+                    onTabSelected = { pushOfflineTab(it) }
                 )
             }
         },
@@ -105,7 +151,7 @@ fun OfflineDashboardScreen(
                         onSmsContact = { contact ->
                             offlineActiveChatPhone = contact.phone
                             offlineActiveChatName = contact.name
-                            activeOfflineTab = OfflineScreen.SMS_MMS
+                            pushOfflineTab(OfflineScreen.SMS_MMS)
                         },
                         onInternetFeatureAttempt = { feature ->
                             showInternetFeatureNotice = feature
@@ -147,7 +193,7 @@ fun OfflineDashboardScreen(
                         onSmsFriend = { name, phone ->
                             offlineActiveChatPhone = phone
                             offlineActiveChatName = name
-                            activeOfflineTab = OfflineScreen.SMS_MMS
+                            pushOfflineTab(OfflineScreen.SMS_MMS)
                         }
                     )
                 }
@@ -201,26 +247,54 @@ fun OfflineDashboardScreen(
                 )
             }
 
-            // SIM Call Confirmation Dialog
+            // SIM Call Confirmation Dialog (Phone-style SIM 1 / SIM 2 picker)
             simCallConfirmationTarget?.let { (name, phone) ->
                 AlertDialog(
                     onDismissRequest = { simCallConfirmationTarget = null },
                     containerColor = Slate900,
                     icon = { Icon(Icons.Default.Phone, contentDescription = null, tint = Amber400) },
                     title = {
-                        Text("Initiate SIM / Carrier Call", color = Color.White, fontWeight = FontWeight.Bold)
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Text(name, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 17.sp)
+                            Text(phone, color = Amber400, fontSize = 13.sp, fontFamily = FontFamily.Monospace)
+                        }
                     },
                     text = {
-                        Column {
-                            Text("Call $name ($phone) using your device's cellular SIM card?", color = Slate200, fontSize = 14.sp)
-                            Spacer(modifier = Modifier.height(10.dp))
+                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Text("Choose a SIM card to place direct cellular call:", color = Slate200, fontSize = 13.sp)
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                listOf("SIM 1", "SIM 2").forEach { slot ->
+                                    Button(
+                                        onClick = {
+                                            val target = phone
+                                            simCallConfirmationTarget = null
+                                            directCallInvoker(name, target, slot)
+                                        },
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = if (slot == "SIM 1") Emerald400 else Amber400,
+                                            contentColor = Slate950
+                                        ),
+                                        shape = RoundedCornerShape(12.dp),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .height(48.dp)
+                                    ) {
+                                        Icon(Icons.Default.Call, contentDescription = null, modifier = Modifier.size(16.dp))
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text(slot, fontWeight = FontWeight.Bold)
+                                    }
+                                }
+                            }
                             Surface(
                                 color = Amber400.copy(alpha = 0.12f),
                                 shape = RoundedCornerShape(8.dp),
                                 modifier = Modifier.fillMaxWidth()
                             ) {
                                 Text(
-                                    "Notice: Standard carrier voice minutes or rates apply according to your telecom provider (e.g. Grameenphone, Robi, Banglalink, Teletalk, Airtel).",
+                                    "Standard carrier voice rates apply according to your SIM operator.",
                                     color = Amber200,
                                     fontSize = 11.sp,
                                     modifier = Modifier.padding(10.dp)
@@ -228,32 +302,7 @@ fun OfflineDashboardScreen(
                             }
                         }
                     },
-                    confirmButton = {
-                        Button(
-                            onClick = {
-                                val target = phone
-                                simCallConfirmationTarget = null
-                                NillBookRepository.recordCall(
-                                    name = name,
-                                    phone = target,
-                                    type = CallType.OUTGOING,
-                                    mode = CallMode.SIM_CARRIER,
-                                    simSlot = "SIM 1",
-                                    duration = "Active"
-                                )
-                                try {
-                                    val dialIntent = Intent(Intent.ACTION_DIAL).apply {
-                                        data = Uri.parse("tel:${Uri.encode(target)}")
-                                        flags = Intent.FLAG_ACTIVITY_NEW_TASK
-                                    }
-                                    context.startActivity(dialIntent)
-                                } catch (_: Exception) {}
-                            },
-                            colors = ButtonDefaults.buttonColors(containerColor = Amber400, contentColor = Slate950)
-                        ) {
-                            Text("Call via SIM", fontWeight = FontWeight.Bold)
-                        }
-                    },
+                    confirmButton = {},
                     dismissButton = {
                         TextButton(onClick = { simCallConfirmationTarget = null }) {
                             Text("Cancel", color = Slate400)
@@ -345,19 +394,25 @@ fun OfflineDashboardScreen(
                         Button(
                             onClick = {
                                 if (smsBody.isNotBlank()) {
-                                    NillBookRepository.sendMessage(
-                                        contactName = name,
-                                        phone = phone,
-                                        text = smsBody,
-                                        channel = MessageChannel.SMS
-                                    )
-                                    NillBookRepository.setActiveDraft("")
-                                    composingSmsTarget = null
-                                    NotificationHelper.showNotification(
-                                        context,
-                                        "SMS Sent",
-                                        "Message dispatched via $selectedSlot to $phone"
-                                    )
+                                    if (!DirectCommunicationHelper.hasSendSmsPermission(context)) {
+                                        pendingOfflineSms = Triple(name, phone, smsBody)
+                                        composingSmsTarget = null
+                                        sendSmsPermissionLauncher.launch(Manifest.permission.SEND_SMS)
+                                    } else {
+                                        NillBookRepository.sendMessage(
+                                            contactName = name,
+                                            phone = phone,
+                                            text = smsBody,
+                                            channel = MessageChannel.SMS
+                                        )
+                                        NillBookRepository.setActiveDraft("")
+                                        composingSmsTarget = null
+                                        NotificationHelper.showNotification(
+                                            context,
+                                            "SMS Sent",
+                                            "Message dispatched via $selectedSlot to $phone"
+                                        )
+                                    }
                                 }
                             },
                             colors = ButtonDefaults.buttonColors(containerColor = Amber400, contentColor = Slate950),
@@ -1252,6 +1307,20 @@ fun OfflineSimCallsTab(
                         horizontalArrangement = Arrangement.Center,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
+                        Surface(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable { dialDigits += "+" },
+                            color = Slate800
+                        ) {
+                            Text(
+                                text = "+",
+                                color = Amber400,
+                                fontSize = 18.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                            )
+                        }
                         Text(
                             text = dialDigits.ifEmpty { "Enter phone number" },
                             color = if (dialDigits.isEmpty()) Slate600 else Color.White,
@@ -1274,6 +1343,7 @@ fun OfflineSimCallsTab(
                         listOf("7" to "PQRS", "8" to "TUV", "9" to "WXYZ"),
                         listOf("*" to "", "0" to "+", "#" to "")
                     )
+                    @OptIn(ExperimentalFoundationApi::class)
                     keypad.forEach { row ->
                         Row(
                             modifier = Modifier
@@ -1286,7 +1356,12 @@ fun OfflineSimCallsTab(
                                     modifier = Modifier
                                         .size(54.dp)
                                         .clip(CircleShape)
-                                        .clickable { dialDigits += digit },
+                                        .combinedClickable(
+                                            onClick = { dialDigits += digit },
+                                            onLongClick = {
+                                                if (digit == "0") dialDigits += "+"
+                                            }
+                                        ),
                                     color = Slate800
                                 ) {
                                     Column(

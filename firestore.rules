@@ -1,0 +1,347 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id.size() > 0 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_.-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isOptionalString(data, field, maxLen) {
+      return !(field in data) || (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    function isValidUserCreate(data, userId) {
+      return data.keys().hasAll(['userId', 'name', 'phone', 'showNumberPublic', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'userId', 'name', 'email', 'phone', 'username', 'gender', 'birthday',
+          'bio', 'about', 'location', 'photo', 'coverPhoto', 'showNumberPublic',
+          'presence', 'publicKeyBase64', 'createdAt', 'updatedAt'
+        ])
+        && data.userId == userId
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
+        && data.phone is string && data.phone.size() <= 40
+        && data.showNumberPublic is bool
+        && data.createdAt is timestamp && data.createdAt <= request.time
+        && data.updatedAt is timestamp && data.updatedAt <= request.time
+        && isOptionalString(data, 'email', 160)
+        && isOptionalString(data, 'username', 64)
+        && isOptionalString(data, 'gender', 40)
+        && isOptionalString(data, 'birthday', 32)
+        && isOptionalString(data, 'bio', 400)
+        && isOptionalString(data, 'about', 500)
+        && isOptionalString(data, 'location', 160)
+        && isOptionalString(data, 'photo', 512)
+        && isOptionalString(data, 'coverPhoto', 512)
+        && isOptionalString(data, 'presence', 24)
+        && isOptionalString(data, 'publicKeyBase64', 512);
+    }
+
+    function isValidUserUpdate(data, old) {
+      return data.diff(old).affectedKeys().hasOnly([
+          'name', 'email', 'phone', 'username', 'gender', 'birthday',
+          'bio', 'about', 'location', 'photo', 'coverPhoto', 'showNumberPublic',
+          'presence', 'publicKeyBase64', 'updatedAt'
+        ])
+        && data.userId == old.userId
+        && data.createdAt == old.createdAt
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
+        && data.phone is string && data.phone.size() <= 40
+        && data.showNumberPublic is bool
+        && data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidDirectoryCreate(data, entryId) {
+      return data.keys().hasAll(['userId', 'name', 'phone', 'showNumberPublic', 'presence', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'userId', 'name', 'phone', 'publicKeyBase64', 'showNumberPublic',
+          'presence', 'photo', 'createdAt', 'updatedAt'
+        ])
+        && data.userId == entryId
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
+        && data.phone is string && data.phone.size() <= 40
+        && data.showNumberPublic is bool
+        && data.presence is string && data.presence.size() <= 24
+        && isOptionalString(data, 'publicKeyBase64', 512)
+        && isOptionalString(data, 'photo', 512)
+        && data.createdAt is timestamp && data.createdAt <= request.time
+        && data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidDirectoryUpdate(data, old) {
+      return data.diff(old).affectedKeys().hasOnly([
+          'name', 'phone', 'publicKeyBase64', 'showNumberPublic', 'presence', 'photo', 'updatedAt'
+        ])
+        && data.userId == old.userId
+        && data.createdAt == old.createdAt
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
+        && data.phone is string && data.phone.size() <= 40
+        && data.showNumberPublic is bool
+        && data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidContactCreate(data, userId) {
+      return data.keys().hasAll(['ownerId', 'name', 'phone', 'phoneType', 'group', 'isFavorite', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'ownerId', 'name', 'phone', 'phoneType', 'secondaryPhone', 'secondaryPhoneType',
+          'email', 'address', 'birthday', 'photo', 'isFavorite', 'group',
+          'isRegisteredOnNillBook', 'isOnline', 'syncStatus', 'createdAt', 'updatedAt'
+        ])
+        && data.ownerId == userId
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
+        && data.phone is string && data.phone.size() >= 1 && data.phone.size() <= 40
+        && data.phoneType is string && data.phoneType.size() <= 32
+        && data.group is string && data.group.size() <= 32
+        && data.isFavorite is bool
+        && data.createdAt is timestamp && data.createdAt <= request.time
+        && data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidContactUpdate(data, old) {
+      return data.diff(old).affectedKeys().hasOnly([
+          'name', 'phone', 'phoneType', 'secondaryPhone', 'secondaryPhoneType',
+          'email', 'address', 'birthday', 'photo', 'isFavorite', 'group',
+          'isRegisteredOnNillBook', 'isOnline', 'syncStatus', 'updatedAt'
+        ])
+        && data.ownerId == old.ownerId
+        && data.createdAt == old.createdAt
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
+        && data.phone is string && data.phone.size() >= 1 && data.phone.size() <= 40
+        && data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidCallLogCreate(data, userId) {
+      return data.keys().hasAll(['ownerId', 'name', 'phone', 'type', 'mode', 'simSlot', 'createdAt'])
+        && data.keys().hasOnly([
+          'ownerId', 'name', 'phone', 'type', 'timestampText', 'duration', 'mode', 'simSlot', 'createdAt'
+        ])
+        && data.ownerId == userId
+        && data.name is string && data.name.size() <= 120
+        && data.phone is string && data.phone.size() >= 1 && data.phone.size() <= 40
+        && data.type is string && data.type in ['INCOMING', 'OUTGOING', 'MISSED']
+        && data.mode is string && data.mode in ['INTERNET_AUDIO', 'INTERNET_VIDEO', 'SIM_CARRIER']
+        && data.simSlot is string && data.simSlot.size() <= 32
+        && data.createdAt is timestamp && data.createdAt <= request.time;
+    }
+
+    function isValidMessageCreate(data, userId) {
+      return data.keys().hasAll(['ownerId', 'conversationPhone', 'text', 'isFromMe', 'channel', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'ownerId', 'conversationPhone', 'contactName', 'text', 'timestampText',
+          'isFromMe', 'channel', 'status', 'attachmentUrl', 'attachmentType',
+          'audioDurationSeconds', 'replyToText', 'isEdited', 'isEncrypted',
+          'encryptionAlgorithm', 'createdAt', 'updatedAt'
+        ])
+        && data.ownerId == userId
+        && data.conversationPhone is string && data.conversationPhone.size() >= 1 && data.conversationPhone.size() <= 80
+        && data.text is string && data.text.size() <= 4096
+        && data.isFromMe is bool
+        && data.channel is string && data.channel in ['INTERNET', 'SMS', 'MMS']
+        && data.status is string && data.status in ['SENDING', 'SENT', 'DELIVERED', 'READ', 'FAILED']
+        && data.createdAt is timestamp && data.createdAt <= request.time
+        && data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidMessageUpdate(data, old) {
+      return data.diff(old).affectedKeys().hasOnly(['text', 'status', 'isEdited', 'updatedAt'])
+        && data.ownerId == old.ownerId
+        && data.createdAt == old.createdAt
+        && data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidFriendshipCreate(data) {
+      return data.keys().hasAll(['requesterId', 'addresseeId', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['requesterId', 'addresseeId', 'status', 'createdAt', 'updatedAt'])
+        && data.requesterId == request.auth.uid
+        && data.addresseeId is string && data.addresseeId.size() > 0 && data.addresseeId != request.auth.uid
+        && data.status == 'PENDING'
+        && data.createdAt is timestamp && data.createdAt <= request.time
+        && data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidFriendshipUpdate(data, old) {
+      return data.diff(old).affectedKeys().hasOnly(['status', 'updatedAt'])
+        && old.status == 'PENDING'
+        && data.status == 'ACCEPTED'
+        && data.requesterId == old.requesterId
+        && data.addresseeId == old.addresseeId
+        && data.createdAt == old.createdAt
+        && data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidEncryptedRelayCreate(data) {
+      return data.keys().hasAll([
+          'senderId', 'senderPhone', 'recipientUid', 'recipientPhone',
+          'senderPublicKeyBase64', 'ivBase64', 'ciphertextBase64',
+          'expiresAtEpochMs', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'senderId', 'senderPhone', 'recipientUid', 'recipientPhone',
+          'senderPublicKeyBase64', 'ivBase64', 'ciphertextBase64',
+          'expiresAtEpochMs', 'createdAt'
+        ])
+        && data.senderId == request.auth.uid
+        && data.senderPhone is string && data.senderPhone.size() <= 40
+        && data.recipientUid is string && data.recipientUid.size() >= 1 && data.recipientUid.size() <= 128
+        && data.recipientPhone is string && data.recipientPhone.size() >= 1 && data.recipientPhone.size() <= 40
+        && data.senderPublicKeyBase64 is string && data.senderPublicKeyBase64.size() >= 16 && data.senderPublicKeyBase64.size() <= 512
+        && data.ivBase64 is string && data.ivBase64.size() >= 8 && data.ivBase64.size() <= 64
+        && data.ciphertextBase64 is string && data.ciphertextBase64.size() >= 8 && data.ciphertextBase64.size() <= 32768
+        && data.expiresAtEpochMs is int && data.expiresAtEpochMs > 0
+        && data.createdAt is timestamp && data.createdAt <= request.time;
+    }
+
+    function isValidOnlineCallCreate(data) {
+      return data.keys().hasAll([
+          'callerId', 'callerName', 'callerPhone',
+          'calleeId', 'calleeName', 'calleePhone',
+          'mode', 'status', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'callerId', 'callerName', 'callerPhone',
+          'calleeId', 'calleeName', 'calleePhone',
+          'mode', 'status', 'createdAt', 'updatedAt'
+        ])
+        && data.callerId == request.auth.uid
+        && data.callerName is string && data.callerName.size() >= 1 && data.callerName.size() <= 120
+        && data.callerPhone is string && data.callerPhone.size() <= 40
+        && data.calleeId is string && data.calleeId.size() >= 1 && data.calleeId.size() <= 128 && data.calleeId != request.auth.uid
+        && data.calleeName is string && data.calleeName.size() >= 1 && data.calleeName.size() <= 120
+        && data.calleePhone is string && data.calleePhone.size() <= 40
+        && data.mode is string && data.mode in ['INTERNET_AUDIO', 'INTERNET_VIDEO']
+        && data.status == 'RINGING'
+        && data.createdAt is timestamp && data.createdAt <= request.time
+        && data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidOnlineCallUpdate(data, old) {
+      return data.diff(old).affectedKeys().hasOnly(['status', 'updatedAt'])
+        && data.callerId == old.callerId
+        && data.calleeId == old.calleeId
+        && data.mode == old.mode
+        && data.createdAt == old.createdAt
+        && data.status is string && data.status in ['ACCEPTED', 'DECLINED', 'ENDED', 'MISSED']
+        && data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidAudioChunkCreate(data) {
+      return data.keys().hasAll(['senderId', 'recipientUid', 'seq', 'audioBase64', 'createdAt'])
+        && data.keys().hasOnly(['senderId', 'recipientUid', 'seq', 'audioBase64', 'createdAt'])
+        && data.senderId == request.auth.uid
+        && data.recipientUid is string && data.recipientUid.size() >= 1 && data.recipientUid.size() <= 128 && data.recipientUid != request.auth.uid
+        && data.seq is int && data.seq >= 0
+        && data.audioBase64 is string && data.audioBase64.size() >= 1 && data.audioBase64.size() <= 32768
+        && data.createdAt is timestamp && data.createdAt <= request.time;
+    }
+
+    match /users/{userId} {
+      allow get: if isOwner(userId);
+      allow list: if false;
+      allow create: if isOwner(userId) && isValidId(userId) && isValidUserCreate(incoming(), userId);
+      allow update: if isOwner(userId) && isValidUserUpdate(incoming(), existing());
+      allow delete: if isOwner(userId);
+
+      match /contacts/{contactId} {
+        allow get, list: if isOwner(userId);
+        allow create: if isOwner(userId) && isValidId(contactId) && isValidContactCreate(incoming(), userId);
+        allow update: if isOwner(userId) && isValidContactUpdate(incoming(), existing());
+        allow delete: if isOwner(userId);
+      }
+
+      match /call_logs/{logId} {
+        allow get, list: if isOwner(userId);
+        allow create: if isOwner(userId) && isValidId(logId) && isValidCallLogCreate(incoming(), userId);
+        allow update: if false;
+        allow delete: if isOwner(userId);
+      }
+
+      match /messages/{messageId} {
+        allow get, list: if isOwner(userId);
+        allow create: if isOwner(userId) && isValidId(messageId) && isValidMessageCreate(incoming(), userId);
+        allow update: if isOwner(userId) && isValidMessageUpdate(incoming(), existing());
+        allow delete: if isOwner(userId);
+      }
+    }
+
+    match /directory_entries/{entryId} {
+      allow get, list: if isSignedIn();
+      allow create: if isOwner(entryId) && isValidId(entryId) && isValidDirectoryCreate(incoming(), entryId);
+      allow update: if isOwner(entryId) && isValidDirectoryUpdate(incoming(), existing());
+      allow delete: if isOwner(entryId);
+    }
+
+    match /friendships/{friendshipId} {
+      allow get, list: if isSignedIn() && (
+        existing().requesterId == request.auth.uid ||
+        existing().addresseeId == request.auth.uid
+      );
+      allow create: if isSignedIn() && isValidId(friendshipId) && isValidFriendshipCreate(incoming());
+      allow update: if isSignedIn() && existing().addresseeId == request.auth.uid && isValidFriendshipUpdate(incoming(), existing());
+      allow delete: if isSignedIn() && (
+        existing().requesterId == request.auth.uid ||
+        existing().addresseeId == request.auth.uid
+      );
+    }
+
+    match /encrypted_relay/{messageId} {
+      allow get, list: if isSignedIn() && (
+        existing().recipientUid == request.auth.uid ||
+        existing().senderId == request.auth.uid
+      );
+      allow create: if isSignedIn() && isValidId(messageId) && isValidEncryptedRelayCreate(incoming());
+      allow update: if false;
+      allow delete: if isSignedIn() && (
+        existing().recipientUid == request.auth.uid ||
+        existing().senderId == request.auth.uid
+      );
+    }
+
+    match /online_calls/{callId} {
+      allow get, list: if isSignedIn() && (
+        existing().callerId == request.auth.uid ||
+        existing().calleeId == request.auth.uid
+      );
+      allow create: if isSignedIn() && isValidId(callId) && isValidOnlineCallCreate(incoming());
+      allow update: if isSignedIn() && (
+        existing().callerId == request.auth.uid ||
+        existing().calleeId == request.auth.uid
+      ) && isValidOnlineCallUpdate(incoming(), existing());
+      allow delete: if isSignedIn() && (
+        existing().callerId == request.auth.uid ||
+        existing().calleeId == request.auth.uid
+      );
+
+      match /audio_chunks/{chunkId} {
+        allow get, list: if isSignedIn() && (
+          existing().senderId == request.auth.uid ||
+          existing().recipientUid == request.auth.uid
+        );
+        allow create: if isSignedIn() && isValidId(chunkId) && isValidAudioChunkCreate(incoming());
+        allow update: if false;
+        allow delete: if isSignedIn() && (
+          existing().senderId == request.auth.uid ||
+          existing().recipientUid == request.auth.uid
+        );
+      }
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

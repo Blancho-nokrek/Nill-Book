@@ -1,114 +1,99 @@
 package com.example
 
 import android.content.Intent
-import android.net.Uri
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
-import androidx.compose.foundation.background
-import androidx.compose.foundation.border
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Info
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.Icon
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.data.*
+import com.example.data.security.E2EEMessagingManager
+import com.example.data.security.PermissionManager
 import com.example.ui.components.ActiveCallScreenModal
 import com.example.ui.components.AppScreen
 import com.example.ui.components.NillBookBottomBar
 import com.example.ui.components.NillBookTopBar
 import com.example.ui.components.SmartCallOptionDialog
+import com.example.ui.components.rememberDirectCallInvoker
 import com.example.ui.screens.*
 import com.example.ui.theme.Cyan400
-import com.example.ui.theme.Emerald400
 import com.example.ui.theme.NillBookTheme
+import com.example.ui.theme.Slate300
 import com.example.ui.theme.Slate900
 import com.example.ui.theme.Slate950
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
-import com.example.data.security.E2EEMessagingManager
-import com.example.data.security.PermissionManager
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+
+private sealed interface OnlineNavDest {
+    data class Tab(val screen: AppScreen) : OnlineNavDest
+    data class Chat(val phone: String, val name: String) : OnlineNavDest
+    data class UserProfile(val userIdOrPhone: String?) : OnlineNavDest
+}
 
 class MainActivity : ComponentActivity() {
+    private val pendingIntentFlow = MutableStateFlow<Intent?>(null)
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        pendingIntentFlow.value = intent
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
 
-        // Initialize Android notification channels
         NotificationHelper.initializeChannels(this)
-
-        // Initialize Local Storage & Attachment manager
         LocalStorageManager.initialize(this)
-
-        // Initialize Security & End-to-End Encryption Subsystems
         E2EEMessagingManager.initialize(this)
         PermissionManager.initialize(this)
-
-        // Initialize Android ConnectivityManager NetworkCallback monitor
         NetworkMonitor.startMonitoring(this)
-
-        // Initialize Repository & Persistent Session (Auto-login like Facebook / Instagram)
         NillBookRepository.initialize(this)
+        pendingIntentFlow.value = intent
 
         setContent {
             NillBookTheme {
                 val context = LocalContext.current
+                val firebaseUser by FirebaseAuthManager.authStateFlow().collectAsState(
+                    initial = FirebaseAuthManager.currentUser()
+                )
                 val user by NillBookRepository.currentUser.collectAsState()
+                val profileLoadedFromCloud by NillBookRepository.profileLoadedFromCloud.collectAsState()
                 val friendships by NillBookRepository.friendships.collectAsState()
                 val conversations by NillBookRepository.conversations.collectAsState()
                 val activeCallState by NillBookRepository.activeCallState.collectAsState()
+                val latestIntent by pendingIntentFlow.collectAsState()
 
-                // Automatic network monitoring state
                 val networkState by NetworkMonitor.networkState.collectAsState()
                 val isOnline = networkState.isOnline
 
-                var currentScreen by remember { mutableStateOf(AppScreen.SEARCH) }
-                var showAuthModal by remember { mutableStateOf(false) }
-
-                // In-App Alert banner state
-                var inAppAlertText by remember { mutableStateOf<String?>(null) }
-
-                // Global Smart Call Option Dialog Target: Pair(name, phone)
-                var globalCallTarget by remember { mutableStateOf<Pair<String, String>?>(null) }
-
-                // Track if viewing another user's profile
-                var viewingProfileUserId by remember { mutableStateOf<String?>(null) }
-
-                // Quick add contact pre-filled parameters from search screen
-                var pendingAddName by remember { mutableStateOf<String?>(null) }
-                var pendingAddPhone by remember { mutableStateOf<String?>(null) }
-
-                // Direct chat launch target from search or contacts
-                var activeChatPhone by remember { mutableStateOf<String?>(null) }
-                var activeChatName by remember { mutableStateOf<String?>(null) }
-
-                val incomingRequestsCount = remember(friendships, user) {
-                    val meId = user?.id ?: ""
-                    friendships.count { it.addresseeId == meId && it.status == "PENDING" }
-                }
-
-                val unreadMessagesCount = remember(conversations) {
-                    conversations.sumOf { it.unreadCount }
-                }
+                val directCallInvoker = rememberDirectCallInvoker()
 
                 // System Permission Request on First Launch (Native Android OS pop-up only)
                 val requestPermissionsLauncher = rememberLauncherForActivityResult(
@@ -120,6 +105,7 @@ class MainActivity : ComponentActivity() {
                             PermissionManager.setPermissionDeniedByUser(context, perm, true)
                         }
                     }
+                    NillBookRepository.syncDeviceRecords(context)
                 }
 
                 LaunchedEffect(Unit) {
@@ -127,318 +113,400 @@ class MainActivity : ComponentActivity() {
                         requestPermissionsLauncher.launch(
                             PermissionManager.getAllRequiredPermissionsArray()
                         )
+                    } else {
+                        NillBookRepository.syncDeviceRecords(context)
                     }
                 }
 
-                // Automatic online sync without intrusive top notification banners
-                var previousOnlineState by remember { mutableStateOf<Boolean?>(null) }
-                LaunchedEffect(isOnline) {
-                    if (previousOnlineState != null && previousOnlineState != isOnline) {
-                        if (isOnline) {
-                            NillBookRepository.syncOfflineData()
-                            NillBookRepository.syncOfflineMessagesForCurrentUser()
-                        }
-                    }
-                    previousOnlineState = isOnline
-                }
-
-                // Collect in-app alerts (Strictly auto-dismisses in 2 seconds)
+                // Silent automatic Google Sign-In attempt when unauthenticated (no manual prompt pop-up)
                 LaunchedEffect(Unit) {
-                    NotificationHelper.inAppAlerts.collect { alert ->
-                        inAppAlertText = "${alert.title}: ${alert.message}"
-                        delay(2000L)
-                        inAppAlertText = null
+                    if (FirebaseAuthManager.currentUser() == null) {
+                        FirebaseAuthManager.attemptAutoSignIn(context)
                     }
                 }
 
-                val isChatActive = currentScreen == AppScreen.MESSAGES && !activeChatPhone.isNullOrBlank()
-
-                // Handle back press
-                BackHandler(
-                    enabled = isChatActive ||
-                            (isOnline && currentScreen != AppScreen.SEARCH) ||
-                            showAuthModal ||
-                            viewingProfileUserId != null ||
-                            globalCallTarget != null
-                ) {
-                    if (globalCallTarget != null) {
-                        globalCallTarget = null
-                    } else if (showAuthModal) {
-                        showAuthModal = false
-                    } else if (isChatActive) {
-                        activeChatPhone = null
-                        activeChatName = null
-                    } else if (viewingProfileUserId != null) {
-                        viewingProfileUserId = null
-                    } else if (isOnline) {
-                        currentScreen = AppScreen.SEARCH
+                // Bind Firestore real-time database listeners whenever authenticated uid changes
+                LaunchedEffect(firebaseUser?.uid) {
+                    val uid = firebaseUser?.uid
+                    if (uid != null) {
+                        NillBookRepository.attachCloudSync(context, uid)
+                    } else {
+                        NillBookRepository.detachCloudSync()
                     }
                 }
 
-                if (user == null) {
-                    // Mandatory Authentication Gate: User must either log in or create an account to enter
+                if (firebaseUser == null || user == null) {
                     AuthScreen(
-                        onDismiss = { /* Must authenticate to enter */ },
-                        initialMode = "login"
+                        firebaseUser = firebaseUser,
+                        profileLoadedFromCloud = profileLoadedFromCloud,
+                        onDismiss = {}
                     )
                 } else {
-                    // Dual UI System: Separate Dedicated Online UI and Offline UI (Switch automatically based on connection)
-                    Box(modifier = Modifier.fillMaxSize()) {
-                    AnimatedContent(
-                        targetState = isOnline,
-                        transitionSpec = { fadeIn() togetherWith fadeOut() },
-                        label = "dual_ui_system_switch"
-                    ) { isOnlineActive ->
-                        if (isOnlineActive) {
-                            // Online UI - Full Power Mode (Cyan / Slate, Top Bar, Bottom Bar, 6 Navigation Hubs)
-                            Scaffold(
-                                modifier = Modifier.fillMaxSize(),
-                                containerColor = Slate950,
-                                contentWindowInsets = if (isChatActive) WindowInsets(0, 0, 0, 0) else androidx.compose.material3.ScaffoldDefaults.contentWindowInsets,
-                                topBar = {
-                                    if (!isChatActive) {
-                                        NillBookTopBar(
-                                            currentScreen = currentScreen,
-                                            userName = user?.name ?: "NillBook",
-                                            userPhoto = user?.photo,
-                                            friendRequestsCount = incomingRequestsCount,
-                                            isOnline = true,
-                                            networkState = networkState,
-                                            onToggleOnlineMode = {
-                                                NetworkMonitor.toggleSimulationMode()
-                                            },
-                                            onProfileClick = {
-                                                viewingProfileUserId = null
-                                                currentScreen = AppScreen.PROFILE
-                                            }
-                                        )
-                                    }
-                                },
-                                bottomBar = {
-                                    if (!isChatActive) {
-                                        NillBookBottomBar(
-                                            currentScreen = currentScreen,
-                                            friendRequestsCount = incomingRequestsCount,
-                                            unreadMessagesCount = unreadMessagesCount,
-                                            onScreenSelected = { screen ->
-                                                if (screen == AppScreen.PROFILE) {
-                                                    viewingProfileUserId = null
-                                                }
-                                                currentScreen = screen
-                                            }
-                                        )
-                                    }
+                    key(firebaseUser?.uid) {
+                        val navStack = remember {
+                            mutableStateListOf<OnlineNavDest>(OnlineNavDest.Tab(AppScreen.SEARCH))
+                        }
+                        val currentDest = navStack.last()
+
+                        fun pushDest(dest: OnlineNavDest) {
+                            if (navStack.lastOrNull() != dest) {
+                                if (navStack.size >= 30) {
+                                    navStack.removeAt(1)
                                 }
-                            ) { innerPadding ->
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxSize()
-                                        .padding(innerPadding)
-                                ) {
-                                    AnimatedContent(
-                                        targetState = currentScreen,
-                                        transitionSpec = { fadeIn() togetherWith fadeOut() },
-                                        label = "screen_transition"
-                                    ) { screen ->
-                                        when (screen) {
-                                            AppScreen.SEARCH -> {
-                                                SearchScreen(
-                                                    onAddContactDirectly = { name, phone ->
-                                                        pendingAddName = name
-                                                        pendingAddPhone = phone
-                                                        currentScreen = AppScreen.CONTACTS
-                                                    },
-                                                    onOpenChat = { phone, name ->
-                                                        activeChatPhone = phone
-                                                        activeChatName = name
-                                                        currentScreen = AppScreen.MESSAGES
-                                                    },
-                                                    onViewProfile = { uid ->
-                                                        viewingProfileUserId = uid
-                                                        currentScreen = AppScreen.PROFILE
-                                                    },
-                                                    onTriggerCall = { name, phone ->
-                                                        globalCallTarget = Pair(name, phone)
+                                navStack.add(dest)
+                            }
+                        }
+
+                        fun popDest() {
+                            if (navStack.size > 1) {
+                                navStack.removeAt(navStack.lastIndex)
+                            }
+                        }
+
+                        val currentScreen = when (currentDest) {
+                            is OnlineNavDest.Tab -> currentDest.screen
+                            is OnlineNavDest.Chat -> AppScreen.MESSAGES
+                            is OnlineNavDest.UserProfile -> AppScreen.PROFILE
+                        }
+                        val activeChatPhone = (currentDest as? OnlineNavDest.Chat)?.phone
+                        val activeChatName = (currentDest as? OnlineNavDest.Chat)?.name
+                        val viewingProfileUserId = (currentDest as? OnlineNavDest.UserProfile)?.userIdOrPhone
+                        val isChatActive = currentDest is OnlineNavDest.Chat
+
+                        var activeInAppAlert by remember { mutableStateOf<NotificationHelper.InAppAlert?>(null) }
+                        var globalCallTarget by remember { mutableStateOf<Pair<String, String>?>(null) }
+                        var pendingAddName by remember { mutableStateOf<String?>(null) }
+                        var pendingAddPhone by remember { mutableStateOf<String?>(null) }
+                        var pendingDialNumber by remember { mutableStateOf<String?>(null) }
+
+                        LaunchedEffect(latestIntent) {
+                            val incoming = latestIntent ?: return@LaunchedEffect
+                            if (incoming.action == Intent.ACTION_DIAL) {
+                                val dialNum = incoming.data?.schemeSpecificPart
+                                if (!dialNum.isNullOrBlank()) {
+                                    pendingDialNumber = dialNum
+                                }
+                                pushDest(OnlineNavDest.Tab(AppScreen.CALLS))
+                                pendingIntentFlow.value = null
+                            } else {
+                                val navTarget = incoming.getStringExtra(NotificationHelper.EXTRA_NAV_TARGET)
+                                if (!navTarget.isNullOrBlank()) {
+                                    when (navTarget) {
+                                        "CHAT" -> {
+                                            val phone = incoming.getStringExtra(NotificationHelper.EXTRA_CHAT_PHONE)
+                                            val name = incoming.getStringExtra(NotificationHelper.EXTRA_CHAT_NAME)
+                                            if (!phone.isNullOrBlank()) {
+                                                pushDest(OnlineNavDest.Chat(phone, name ?: phone))
+                                            } else {
+                                                pushDest(OnlineNavDest.Tab(AppScreen.MESSAGES))
+                                            }
+                                        }
+                                        "MESSAGES" -> pushDest(OnlineNavDest.Tab(AppScreen.MESSAGES))
+                                        "FRIENDS" -> pushDest(OnlineNavDest.Tab(AppScreen.FRIENDS))
+                                        "CALLS" -> pushDest(OnlineNavDest.Tab(AppScreen.CALLS))
+                                        "PROFILE" -> pushDest(OnlineNavDest.UserProfile(null))
+                                    }
+                                    pendingIntentFlow.value = null
+                                }
+                            }
+                        }
+
+                        val incomingRequestsCount = remember(friendships, user) {
+                            val meId = user?.id ?: ""
+                            friendships.count { it.addresseeId == meId && it.status == "PENDING" }
+                        }
+
+                        val unreadMessagesCount = remember(conversations) {
+                            conversations.sumOf { it.unreadCount }
+                        }
+
+                        var previousOnlineState by remember { mutableStateOf<Boolean?>(null) }
+                        LaunchedEffect(isOnline) {
+                            if (previousOnlineState != null && previousOnlineState != isOnline) {
+                                if (isOnline) {
+                                    NillBookRepository.syncOfflineData()
+                                    NillBookRepository.syncOfflineMessagesForCurrentUser()
+                                }
+                            }
+                            previousOnlineState = isOnline
+                        }
+
+                        LaunchedEffect(Unit) {
+                            NotificationHelper.inAppAlerts.collect { alert ->
+                                activeInAppAlert = alert
+                            }
+                        }
+
+                        LaunchedEffect(activeInAppAlert) {
+                            if (activeInAppAlert != null) {
+                                delay(4000L)
+                                activeInAppAlert = null
+                            }
+                        }
+
+                        BackHandler(
+                            enabled = globalCallTarget != null || (isOnline && navStack.size > 1)
+                        ) {
+                            if (globalCallTarget != null) {
+                                globalCallTarget = null
+                            } else if (isOnline) {
+                                popDest()
+                            }
+                        }
+
+                        Box(modifier = Modifier.fillMaxSize()) {
+                            AnimatedContent(
+                                targetState = isOnline,
+                                transitionSpec = { fadeIn() togetherWith fadeOut() },
+                                label = "dual_ui_system_switch"
+                            ) { isOnlineActive ->
+                                if (isOnlineActive) {
+                                    Scaffold(
+                                        modifier = Modifier.fillMaxSize(),
+                                        containerColor = Slate950,
+                                        contentWindowInsets = if (isChatActive) WindowInsets(0, 0, 0, 0) else androidx.compose.material3.ScaffoldDefaults.contentWindowInsets,
+                                        topBar = {
+                                            if (!isChatActive) {
+                                                NillBookTopBar(
+                                                    currentScreen = currentScreen,
+                                                    userName = user?.name ?: "NillBook",
+                                                    userPhoto = user?.photo,
+                                                    friendRequestsCount = incomingRequestsCount,
+                                                    isOnline = true,
+                                                    networkState = networkState,
+                                                    onToggleOnlineMode = { NetworkMonitor.toggleSimulationMode() },
+                                                    onProfileClick = {
+                                                        pushDest(OnlineNavDest.UserProfile(null))
                                                     }
                                                 )
                                             }
-                                            AppScreen.MESSAGES -> {
-                                                MessagesScreen(
-                                                    initialPhone = activeChatPhone,
-                                                    initialName = activeChatName,
-                                                    onOpenChat = { phone, name ->
-                                                        activeChatPhone = phone
-                                                        activeChatName = name
-                                                    },
-                                                    onClearTarget = {
-                                                        activeChatPhone = null
-                                                        activeChatName = null
-                                                    },
-                                                    onViewProfile = { uidOrPhone ->
-                                                        viewingProfileUserId = uidOrPhone
-                                                        currentScreen = AppScreen.PROFILE
-                                                    },
-                                                    onTriggerCall = { name, phone ->
-                                                        globalCallTarget = Pair(name, phone)
-                                                    }
-                                                )
-                                            }
-                                            AppScreen.CONTACTS -> {
-                                                ContactsScreen(
-                                                    initialAddName = pendingAddName,
-                                                    initialAddPhone = pendingAddPhone,
-                                                    onOpenChat = { phone, name ->
-                                                        activeChatPhone = phone
-                                                        activeChatName = name
-                                                        currentScreen = AppScreen.MESSAGES
-                                                    },
-                                                    onViewProfile = { phoneOrUid ->
-                                                        viewingProfileUserId = phoneOrUid
-                                                        currentScreen = AppScreen.PROFILE
-                                                    }
-                                                )
-                                                LaunchedEffect(pendingAddName, pendingAddPhone) {
-                                                    if (pendingAddName != null || pendingAddPhone != null) {
-                                                        pendingAddName = null
-                                                        pendingAddPhone = null
-                                                    }
-                                                }
-                                            }
-                                            AppScreen.FRIENDS -> {
-                                                FriendsScreen(
-                                                    onOpenChat = { phone, name ->
-                                                        activeChatPhone = phone
-                                                        activeChatName = name
-                                                        currentScreen = AppScreen.MESSAGES
-                                                    },
-                                                    onViewProfile = { uid ->
-                                                        viewingProfileUserId = uid
-                                                        currentScreen = AppScreen.PROFILE
-                                                    },
-                                                    onTriggerCall = { name, phone ->
-                                                        globalCallTarget = Pair(name, phone)
-                                                    }
-                                                )
-                                            }
-                                            AppScreen.CALLS -> {
-                                                CallsScreen(
-                                                    onTriggerCall = { name, phone ->
-                                                        globalCallTarget = Pair(name, phone)
-                                                    },
-                                                    onOpenChat = { phone, name ->
-                                                        activeChatPhone = phone
-                                                        activeChatName = name
-                                                        currentScreen = AppScreen.MESSAGES
-                                                    },
-                                                    onViewProfile = { phoneOrUid ->
-                                                        viewingProfileUserId = phoneOrUid
-                                                        currentScreen = AppScreen.PROFILE
-                                                    }
-                                                )
-                                            }
-                                            AppScreen.PROFILE -> {
-                                                ProfileScreen(
-                                                    targetUserId = viewingProfileUserId,
-                                                    onOpenAuth = { showAuthModal = true },
-                                                    onBack = {
-                                                        viewingProfileUserId = null
-                                                        currentScreen = AppScreen.SEARCH
-                                                    },
-                                                    onOpenChat = { phone, name ->
-                                                        activeChatPhone = phone
-                                                        activeChatName = name
-                                                        currentScreen = AppScreen.MESSAGES
+                                        },
+                                        bottomBar = {
+                                            if (!isChatActive) {
+                                                NillBookBottomBar(
+                                                    currentScreen = currentScreen,
+                                                    friendRequestsCount = incomingRequestsCount,
+                                                    unreadMessagesCount = unreadMessagesCount,
+                                                    onScreenSelected = { screen ->
+                                                        if (screen == AppScreen.PROFILE) {
+                                                            pushDest(OnlineNavDest.UserProfile(null))
+                                                        } else {
+                                                            pushDest(OnlineNavDest.Tab(screen))
+                                                        }
                                                     }
                                                 )
                                             }
                                         }
+                                    ) { innerPadding ->
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxSize()
+                                                .padding(innerPadding)
+                                        ) {
+                                            AnimatedContent(
+                                                targetState = currentScreen,
+                                                transitionSpec = { fadeIn() togetherWith fadeOut() },
+                                                label = "screen_transition"
+                                            ) { screen ->
+                                                when (screen) {
+                                                    AppScreen.SEARCH -> {
+                                                        SearchScreen(
+                                                            onAddContactDirectly = { name, phone ->
+                                                                pendingAddName = name
+                                                                pendingAddPhone = phone
+                                                                pushDest(OnlineNavDest.Tab(AppScreen.CONTACTS))
+                                                            },
+                                                            onOpenChat = { phone, name ->
+                                                                pushDest(OnlineNavDest.Chat(phone, name))
+                                                            },
+                                                            onViewProfile = { uid ->
+                                                                pushDest(OnlineNavDest.UserProfile(uid))
+                                                            },
+                                                            onTriggerCall = { name, phone ->
+                                                                globalCallTarget = Pair(name, phone)
+                                                            }
+                                                        )
+                                                    }
+                                                    AppScreen.MESSAGES -> {
+                                                        MessagesScreen(
+                                                            initialPhone = activeChatPhone,
+                                                            initialName = activeChatName,
+                                                            onOpenChat = { phone, name ->
+                                                                pushDest(OnlineNavDest.Chat(phone, name))
+                                                            },
+                                                            onClearTarget = {
+                                                                if (navStack.lastOrNull() is OnlineNavDest.Chat) {
+                                                                    popDest()
+                                                                }
+                                                            },
+                                                            onViewProfile = { uidOrPhone ->
+                                                                pushDest(OnlineNavDest.UserProfile(uidOrPhone))
+                                                            },
+                                                            onTriggerCall = { name, phone ->
+                                                                globalCallTarget = Pair(name, phone)
+                                                            }
+                                                        )
+                                                    }
+                                                    AppScreen.CONTACTS -> {
+                                                        ContactsScreen(
+                                                            initialAddName = pendingAddName,
+                                                            initialAddPhone = pendingAddPhone,
+                                                            onOpenChat = { phone, name ->
+                                                                pushDest(OnlineNavDest.Chat(phone, name))
+                                                            },
+                                                            onViewProfile = { phoneOrUid ->
+                                                                pushDest(OnlineNavDest.UserProfile(phoneOrUid))
+                                                            }
+                                                        )
+                                                        LaunchedEffect(pendingAddName, pendingAddPhone) {
+                                                            if (pendingAddName != null || pendingAddPhone != null) {
+                                                                pendingAddName = null
+                                                                pendingAddPhone = null
+                                                            }
+                                                        }
+                                                    }
+                                                    AppScreen.FRIENDS -> {
+                                                        FriendsScreen(
+                                                            onOpenChat = { phone, name ->
+                                                                pushDest(OnlineNavDest.Chat(phone, name))
+                                                            },
+                                                            onViewProfile = { uid ->
+                                                                pushDest(OnlineNavDest.UserProfile(uid))
+                                                            },
+                                                            onTriggerCall = { name, phone ->
+                                                                globalCallTarget = Pair(name, phone)
+                                                            }
+                                                        )
+                                                    }
+                                                    AppScreen.CALLS -> {
+                                                        CallsScreen(
+                                                            onTriggerCall = { name, phone ->
+                                                                globalCallTarget = Pair(name, phone)
+                                                            },
+                                                            onOpenChat = { phone, name ->
+                                                                pushDest(OnlineNavDest.Chat(phone, name))
+                                                            },
+                                                            onViewProfile = { phoneOrUid ->
+                                                                pushDest(OnlineNavDest.UserProfile(phoneOrUid))
+                                                            },
+                                                            initialDialNumber = pendingDialNumber,
+                                                            onClearInitialDial = { pendingDialNumber = null }
+                                                        )
+                                                    }
+                                                    AppScreen.PROFILE -> {
+                                                        ProfileScreen(
+                                                            targetUserId = viewingProfileUserId,
+                                                            onOpenAuth = {
+                                                                NillBookRepository.logout(context)
+                                                            },
+                                                            onBack = if (navStack.size > 1) {
+                                                                { popDest() }
+                                                            } else null,
+                                                            onOpenChat = { phone, name ->
+                                                                pushDest(OnlineNavDest.Chat(phone, name))
+                                                            }
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    OfflineDashboardScreen(
+                                        onTriggerCall = { name, phone ->
+                                            globalCallTarget = Pair(name, phone)
+                                        }
+                                    )
+                                }
+                            }
+
+                            activeInAppAlert?.let { alert ->
+                                Surface(
+                                    color = Slate900,
+                                    shape = RoundedCornerShape(14.dp),
+                                    border = CardDefaults.outlinedCardBorder().copy(
+                                        brush = androidx.compose.ui.graphics.SolidColor(Cyan400.copy(alpha = 0.7f))
+                                    ),
+                                    shadowElevation = 8.dp,
+                                    modifier = Modifier
+                                        .align(Alignment.TopCenter)
+                                        .statusBarsPadding()
+                                        .padding(top = 10.dp, start = 16.dp, end = 16.dp)
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .clickable {
+                                            when (alert.navTarget) {
+                                                "CHAT" -> if (!alert.chatPhone.isNullOrBlank()) {
+                                                    pushDest(OnlineNavDest.Chat(alert.chatPhone, alert.chatName ?: alert.chatPhone))
+                                                } else {
+                                                    pushDest(OnlineNavDest.Tab(AppScreen.MESSAGES))
+                                                }
+                                                "FRIENDS" -> pushDest(OnlineNavDest.Tab(AppScreen.FRIENDS))
+                                                "CALLS" -> pushDest(OnlineNavDest.Tab(AppScreen.CALLS))
+                                                "MESSAGES" -> pushDest(OnlineNavDest.Tab(AppScreen.MESSAGES))
+                                            }
+                                            activeInAppAlert = null
+                                        }
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Image(
+                                            painter = painterResource(id = R.drawable.logo),
+                                            contentDescription = "NillBook Logo",
+                                            contentScale = ContentScale.Crop,
+                                            modifier = Modifier
+                                                .size(28.dp)
+                                                .clip(CircleShape)
+                                        )
+                                        Spacer(modifier = Modifier.width(10.dp))
+                                        Column {
+                                            Text(alert.title, color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                            Text(alert.message, color = Slate300, fontSize = 11.sp, maxLines = 2)
+                                        }
                                     }
                                 }
                             }
-                        } else {
-                            // Dedicated Offline UI - Amber / Copper SIM & Cellular Mode
-                            OfflineDashboardScreen(
-                                onTriggerCall = { name, phone ->
-                                    globalCallTarget = Pair(name, phone)
-                                }
-                            )
-                        }
-                    }
 
-                    // Shared In-App Toast Banner
-                    inAppAlertText?.let { alert ->
-                        Surface(
-                            color = Slate900,
-                            shape = RoundedCornerShape(12.dp),
-                            border = CardDefaults.outlinedCardBorder().copy(
-                                brush = androidx.compose.ui.graphics.SolidColor(Cyan400.copy(alpha = 0.6f))
-                            ),
-                            modifier = Modifier
-                                .align(Alignment.TopCenter)
-                                .statusBarsPadding()
-                                .padding(top = 10.dp, start = 16.dp, end = 16.dp)
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Icon(Icons.Default.Info, contentDescription = null, tint = Cyan400, modifier = Modifier.size(18.dp))
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text(alert, color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Medium)
-                            }
-                        }
-                    }
-
-                    // Auth Modal
-                    if (showAuthModal) {
-                        AuthScreen(
-                            onDismiss = { showAuthModal = false }
-                        )
-                    }
-
-
-                    // Global Smart Call Dialog: 1. Internet Audio, 2. Internet Video, 3. Normal SIM Call
-                    globalCallTarget?.let { (targetName, targetPhone) ->
-                        SmartCallOptionDialog(
-                            contactName = targetName,
-                            phone = targetPhone,
-                            isOnline = isOnline,
-                            onDismiss = { globalCallTarget = null },
-                            onInternetAudioCall = {
-                                NillBookRepository.startInternetCall(targetName, targetPhone, CallMode.INTERNET_AUDIO)
-                            },
-                            onInternetVideoCall = {
-                                NillBookRepository.startInternetCall(targetName, targetPhone, CallMode.INTERNET_VIDEO)
-                            },
-                            onSimCall = { simSlot ->
-                                NillBookRepository.recordCall(
-                                    name = targetName,
+                            globalCallTarget?.let { (targetName, targetPhone) ->
+                                SmartCallOptionDialog(
+                                    contactName = targetName,
                                     phone = targetPhone,
-                                    type = CallType.OUTGOING,
-                                    mode = CallMode.SIM_CARRIER,
-                                    simSlot = simSlot
+                                    isOnline = isOnline,
+                                    onDismiss = { globalCallTarget = null },
+                                    onInternetAudioCall = {
+                                        NillBookRepository.startInternetCall(targetName, targetPhone, CallMode.INTERNET_AUDIO)
+                                    },
+                                    onInternetVideoCall = {
+                                        NillBookRepository.startInternetCall(targetName, targetPhone, CallMode.INTERNET_VIDEO)
+                                    },
+                                    onSimCall = { simSlot ->
+                                        directCallInvoker(targetName, targetPhone, simSlot)
+                                    }
                                 )
-                                val dialIntent = Intent(Intent.ACTION_DIAL, Uri.parse("tel:$targetPhone"))
-                                context.startActivity(dialIntent)
                             }
-                        )
-                    }
 
-                    // Active Real-Time Internet Call Screen Modal
-                    activeCallState?.let { callState ->
-                        ActiveCallScreenModal(
-                            callState = callState,
-                            onMuteToggle = { NillBookRepository.toggleCallMute() },
-                            onSpeakerToggle = { NillBookRepository.toggleCallSpeaker() },
-                            onVideoToggle = { NillBookRepository.toggleCallVideo() },
-                            onEndCall = { NillBookRepository.endActiveCall() }
-                        )
+                            activeCallState?.let { callState ->
+                                ActiveCallScreenModal(
+                                    callState = callState,
+                                    onMuteToggle = { NillBookRepository.toggleCallMute() },
+                                    onSpeakerToggle = { NillBookRepository.toggleCallSpeaker() },
+                                    onVideoToggle = { NillBookRepository.toggleCallVideo() },
+                                    onEndCall = { NillBookRepository.endActiveCall() },
+                                    onAnswerCall = { NillBookRepository.answerIncomingOnlineCall() },
+                                    onDeclineCall = { NillBookRepository.declineIncomingOnlineCall() },
+                                    onFallbackSimCall = {
+                                        val name = callState.contactName
+                                        val phone = callState.phone
+                                        NillBookRepository.endActiveCall()
+                                        directCallInvoker(name, phone, "SIM 1")
+                                    }
+                                )
+                            }
+                        }
                     }
                 }
             }
         }
     }
 }
-}
-
-

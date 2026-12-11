@@ -1,0 +1,13 @@
+{
+  "firestore": {
+    "database": "ai-studio-android-nillbook-103c8d72-bd27-4bca-a465-810566d5b28a",
+    "rules": "firestore.rules"
+  },
+  "emulators": {
+    "firestore": {
+      "host": "127.0.0.1",
+      "port": 8085
+    },
+    "singleProjectMode": true
+  }
+}
