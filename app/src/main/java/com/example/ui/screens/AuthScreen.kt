@@ -54,6 +54,19 @@ fun AuthScreen(
     var selectedCountry by remember { mutableStateOf("BD") }
     var isCountryMenuOpen by remember { mutableStateOf(false) }
 
+    LaunchedEffect(firebaseUser?.uid) {
+        if (registerPhone.isBlank()) {
+            val detected = DirectCommunicationHelper.readDeviceSimNumbers(context).firstOrNull()?.number
+            if (!detected.isNullOrBlank()) {
+                val matchedCountry = PhoneUtils.COUNTRIES.firstOrNull { detected.startsWith(it.dialCode) }
+                if (matchedCountry != null) {
+                    selectedCountry = matchedCountry.code
+                }
+                registerPhone = detected
+            }
+        }
+    }
+
     var registerGender by remember { mutableStateOf("") }
     var isGenderMenuOpen by remember { mutableStateOf(false) }
 

@@ -17,10 +17,17 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.PhoneInTalk
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Icon
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -28,6 +35,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -40,11 +48,13 @@ import com.example.ui.components.AppScreen
 import com.example.ui.components.NillBookBottomBar
 import com.example.ui.components.NillBookTopBar
 import com.example.ui.components.SmartCallOptionDialog
-import com.example.ui.components.rememberDirectCallInvoker
+import com.example.ui.components.rememberDirectCallInvokerWithPrivacy
 import com.example.ui.screens.*
 import com.example.ui.theme.Cyan400
+import com.example.ui.theme.Emerald400
 import com.example.ui.theme.NillBookTheme
 import com.example.ui.theme.Slate300
+import com.example.ui.theme.Slate400
 import com.example.ui.theme.Slate900
 import com.example.ui.theme.Slate950
 import kotlinx.coroutines.delay
@@ -93,7 +103,15 @@ class MainActivity : ComponentActivity() {
                 val networkState by NetworkMonitor.networkState.collectAsState()
                 val isOnline = networkState.isOnline
 
-                val directCallInvoker = rememberDirectCallInvoker()
+                val directCallInvoker = rememberDirectCallInvokerWithPrivacy()
+
+                var showInstallDialerPrompt by remember { mutableStateOf(false) }
+                val installDialerRoleLauncher = rememberLauncherForActivityResult(
+                    contract = ActivityResultContracts.StartActivityForResult()
+                ) {
+                    PermissionManager.markDefaultDialerPrompted(context)
+                    showInstallDialerPrompt = false
+                }
 
                 // System Permission Request on First Launch (Native Android OS pop-up only)
                 val requestPermissionsLauncher = rememberLauncherForActivityResult(
@@ -106,6 +124,11 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                     NillBookRepository.syncDeviceRecords(context)
+                    if (!com.example.telecom.CellularCallManager.isDefaultDialer(context) &&
+                        !PermissionManager.hasPromptedDefaultDialer(context)
+                    ) {
+                        showInstallDialerPrompt = true
+                    }
                 }
 
                 LaunchedEffect(Unit) {
@@ -115,6 +138,11 @@ class MainActivity : ComponentActivity() {
                         )
                     } else {
                         NillBookRepository.syncDeviceRecords(context)
+                        if (!com.example.telecom.CellularCallManager.isDefaultDialer(context) &&
+                            !PermissionManager.hasPromptedDefaultDialer(context)
+                        ) {
+                            showInstallDialerPrompt = true
+                        }
                     }
                 }
 
@@ -174,7 +202,7 @@ class MainActivity : ComponentActivity() {
                         val isChatActive = currentDest is OnlineNavDest.Chat
 
                         var activeInAppAlert by remember { mutableStateOf<NotificationHelper.InAppAlert?>(null) }
-                        var globalCallTarget by remember { mutableStateOf<Pair<String, String>?>(null) }
+                        var globalCallTarget by remember { mutableStateOf<Triple<String, String, Boolean>?>(null) }
                         var pendingAddName by remember { mutableStateOf<String?>(null) }
                         var pendingAddPhone by remember { mutableStateOf<String?>(null) }
                         var pendingDialNumber by remember { mutableStateOf<String?>(null) }
@@ -322,8 +350,8 @@ class MainActivity : ComponentActivity() {
                                                             onViewProfile = { uid ->
                                                                 pushDest(OnlineNavDest.UserProfile(uid))
                                                             },
-                                                            onTriggerCall = { name, phone ->
-                                                                globalCallTarget = Pair(name, phone)
+                                                             onTriggerCall = { name, phone, hidePhone ->
+                                                                globalCallTarget = Triple(name, phone, hidePhone)
                                                             }
                                                         )
                                                     }
@@ -343,7 +371,7 @@ class MainActivity : ComponentActivity() {
                                                                 pushDest(OnlineNavDest.UserProfile(uidOrPhone))
                                                             },
                                                             onTriggerCall = { name, phone ->
-                                                                globalCallTarget = Pair(name, phone)
+                                                                globalCallTarget = Triple(name, phone, false)
                                                             }
                                                         )
                                                     }
@@ -374,14 +402,14 @@ class MainActivity : ComponentActivity() {
                                                                 pushDest(OnlineNavDest.UserProfile(uid))
                                                             },
                                                             onTriggerCall = { name, phone ->
-                                                                globalCallTarget = Pair(name, phone)
+                                                                globalCallTarget = Triple(name, phone, false)
                                                             }
                                                         )
                                                     }
                                                     AppScreen.CALLS -> {
                                                         CallsScreen(
                                                             onTriggerCall = { name, phone ->
-                                                                globalCallTarget = Pair(name, phone)
+                                                                globalCallTarget = Triple(name, phone, false)
                                                             },
                                                             onOpenChat = { phone, name ->
                                                                 pushDest(OnlineNavDest.Chat(phone, name))
@@ -412,9 +440,9 @@ class MainActivity : ComponentActivity() {
                                         }
                                     }
                                 } else {
-                                    OfflineDashboardScreen(
+                                     OfflineDashboardScreen(
                                         onTriggerCall = { name, phone ->
-                                            globalCallTarget = Pair(name, phone)
+                                            globalCallTarget = Triple(name, phone, false)
                                         }
                                     )
                                 }
@@ -468,20 +496,31 @@ class MainActivity : ComponentActivity() {
                                 }
                             }
 
-                            globalCallTarget?.let { (targetName, targetPhone) ->
+                            globalCallTarget?.let { (targetName, targetPhone, hidePhone) ->
                                 SmartCallOptionDialog(
                                     contactName = targetName,
                                     phone = targetPhone,
                                     isOnline = isOnline,
+                                    hidePhone = hidePhone,
                                     onDismiss = { globalCallTarget = null },
                                     onInternetAudioCall = {
-                                        NillBookRepository.startInternetCall(targetName, targetPhone, CallMode.INTERNET_AUDIO)
+                                        NillBookRepository.startInternetCall(
+                                            targetName,
+                                            targetPhone,
+                                            CallMode.INTERNET_AUDIO,
+                                            hidePhone = hidePhone
+                                        )
                                     },
                                     onInternetVideoCall = {
-                                        NillBookRepository.startInternetCall(targetName, targetPhone, CallMode.INTERNET_VIDEO)
+                                        NillBookRepository.startInternetCall(
+                                            targetName,
+                                            targetPhone,
+                                            CallMode.INTERNET_VIDEO,
+                                            hidePhone = hidePhone
+                                        )
                                     },
                                     onSimCall = { simSlot ->
-                                        directCallInvoker(targetName, targetPhone, simSlot)
+                                        directCallInvoker(targetName, targetPhone, simSlot, hidePhone)
                                     }
                                 )
                             }
@@ -498,13 +537,77 @@ class MainActivity : ComponentActivity() {
                                     onFallbackSimCall = {
                                         val name = callState.contactName
                                         val phone = callState.phone
+                                        val hidden = callState.hidePhone
                                         NillBookRepository.endActiveCall()
-                                        directCallInvoker(name, phone, "SIM 1")
+                                        directCallInvoker(name, phone, "SIM 1", hidden)
                                     }
                                 )
                             }
                         }
                     }
+                }
+
+                if (showInstallDialerPrompt) {
+                    AlertDialog(
+                        onDismissRequest = {
+                            PermissionManager.markDefaultDialerPrompted(context)
+                            showInstallDialerPrompt = false
+                        },
+                        icon = {
+                            Icon(
+                                imageVector = Icons.Default.PhoneInTalk,
+                                contentDescription = null,
+                                tint = Emerald400
+                            )
+                        },
+                        title = {
+                            Text(
+                                text = "Enable In-App Calls?",
+                                color = Color.White,
+                                fontWeight = FontWeight.Bold
+                            )
+                        },
+                        text = {
+                            Text(
+                                text = "Set NillBook as your default Phone app so incoming and outgoing SIM calls open directly inside NillBook. If you skip now, you can turn it on anytime from Profile → Settings.",
+                                color = Slate300,
+                                fontSize = 13.sp
+                            )
+                        },
+                        confirmButton = {
+                            Button(
+                                onClick = {
+                                    PermissionManager.markDefaultDialerPrompted(context)
+                                    val roleIntent = com.example.telecom.CellularCallManager
+                                        .createRequestDefaultDialerIntent(context)
+                                    if (roleIntent != null) {
+                                        installDialerRoleLauncher.launch(roleIntent)
+                                    } else {
+                                        showInstallDialerPrompt = false
+                                    }
+                                },
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = Emerald400,
+                                    contentColor = Slate950
+                                ),
+                                modifier = Modifier.testTag("install_dialer_enable_btn")
+                            ) {
+                                Text("Enable", fontWeight = FontWeight.Bold)
+                            }
+                        },
+                        dismissButton = {
+                            TextButton(
+                                onClick = {
+                                    PermissionManager.markDefaultDialerPrompted(context)
+                                    showInstallDialerPrompt = false
+                                },
+                                modifier = Modifier.testTag("install_dialer_skip_btn")
+                            ) {
+                                Text("Later (in Settings)", color = Slate400)
+                            }
+                        },
+                        containerColor = Slate900
+                    )
                 }
             }
         }

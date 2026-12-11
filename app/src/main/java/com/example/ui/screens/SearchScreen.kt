@@ -30,7 +30,7 @@ import androidx.compose.ui.unit.sp
 import com.example.data.*
 import com.example.ui.components.InitialsAvatar
 import com.example.ui.components.SearchBar
-import com.example.ui.components.rememberDirectCallInvoker
+import com.example.ui.components.rememberDirectCallInvokerWithPrivacy
 import com.example.ui.theme.*
 import kotlinx.coroutines.launch
 
@@ -40,12 +40,12 @@ fun SearchScreen(
     onAddContactDirectly: (name: String, phone: String) -> Unit,
     onOpenChat: ((phone: String, name: String) -> Unit)? = null,
     onViewProfile: ((userId: String) -> Unit)? = null,
-    onTriggerCall: ((name: String, phone: String) -> Unit)? = null,
+    onTriggerCall: ((name: String, phone: String, hidePhone: Boolean) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val directCallInvoker = rememberDirectCallInvoker()
+    val directCallInvoker = rememberDirectCallInvokerWithPrivacy()
     var searchMode by remember { mutableStateOf("number") } // "number" or "name"
     var selectedCountry by remember { mutableStateOf("BD") }
     var query by remember { mutableStateOf("") }
@@ -307,25 +307,30 @@ fun SearchScreen(
             SearchResultCard(
                 result = result,
                 onViewProfile = {
-                    val uid = result.userId ?: result.number
+                    val uid = result.userId ?: result.dialPhone.ifBlank { result.number }
                     onViewProfile?.invoke(uid)
                 },
                 onCall = {
-                    if (result.numberVisible && !result.number.contains("•")) {
+                    val targetDial = result.dialPhone.ifBlank { result.number }
+                    val hideNum = !result.numberVisible
+                    if (targetDial.isNotBlank() && !targetDial.contains("•")) {
                         if (onTriggerCall != null) {
-                            onTriggerCall(result.name, result.number)
+                            onTriggerCall(result.name, targetDial, hideNum)
                         } else {
-                            directCallInvoker(result.name, result.number, "SIM 1")
+                            directCallInvoker(result.name, targetDial, "SIM 1", hideNum)
                         }
                     }
                 },
                 onMessage = {
-                    if (result.numberVisible && !result.number.contains("•")) {
-                        onOpenChat?.invoke(result.number, result.name)
+                    val targetDial = result.dialPhone.ifBlank { result.number }
+                    if (result.numberVisible && !targetDial.contains("•")) {
+                        onOpenChat?.invoke(targetDial, result.name)
                     }
                 },
                 onAddContact = {
-                    onAddContactDirectly(result.name, result.number)
+                    if (result.numberVisible) {
+                        onAddContactDirectly(result.name, result.dialPhone.ifBlank { result.number })
+                    }
                 },
                 onFriendAction = {
                     result.userId?.let { uid ->
@@ -388,13 +393,24 @@ fun SearchResultCard(
                         )
                     }
                     Spacer(modifier = Modifier.height(2.dp))
-                    Text(
-                        text = result.number,
-                        color = Cyan400,
-                        fontSize = 14.sp,
-                        fontFamily = FontFamily.Monospace,
-                        fontWeight = FontWeight.Medium
-                    )
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (!result.numberVisible) {
+                            Icon(
+                                Icons.Default.Lock,
+                                contentDescription = "Hidden Number",
+                                tint = Slate400,
+                                modifier = Modifier.size(13.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                        }
+                        Text(
+                            text = if (result.numberVisible) result.number else "Number Hidden (Add Friend to View)",
+                            color = if (result.numberVisible) Cyan400 else Slate400,
+                            fontSize = if (result.numberVisible) 14.sp else 12.sp,
+                            fontFamily = if (result.numberVisible) FontFamily.Monospace else FontFamily.Default,
+                            fontWeight = FontWeight.Medium
+                        )
+                    }
                     Spacer(modifier = Modifier.height(4.dp))
 
                     if (result.registered) {
@@ -442,7 +458,8 @@ fun SearchResultCard(
                 horizontalArrangement = Arrangement.End,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                if (result.numberVisible && !result.number.contains("•")) {
+                val canCall = result.dialPhone.isNotBlank() && !result.dialPhone.contains("•")
+                if (canCall) {
                     OutlinedButton(
                         onClick = onCall,
                         shape = RoundedCornerShape(8.dp),
@@ -456,7 +473,9 @@ fun SearchResultCard(
                         Text("Call", fontSize = 12.sp, fontWeight = FontWeight.Bold)
                     }
                     Spacer(modifier = Modifier.width(6.dp))
+                }
 
+                if (result.numberVisible && !result.number.contains("•")) {
                     OutlinedButton(
                         onClick = onMessage,
                         shape = RoundedCornerShape(8.dp),
@@ -470,19 +489,19 @@ fun SearchResultCard(
                         Text("Message", fontSize = 12.sp, fontWeight = FontWeight.Bold)
                     }
                     Spacer(modifier = Modifier.width(6.dp))
-                }
 
-                OutlinedButton(
-                    onClick = onAddContact,
-                    shape = RoundedCornerShape(8.dp),
-                    colors = ButtonDefaults.outlinedButtonColors(contentColor = Slate300),
-                    border = ButtonDefaults.outlinedButtonBorder.copy(brush = androidx.compose.ui.graphics.SolidColor(Slate700)),
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                    modifier = Modifier.testTag("action_save_contact")
-                ) {
-                    Icon(Icons.Default.PersonAdd, contentDescription = "Save", modifier = Modifier.size(16.dp))
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text("Save", fontSize = 12.sp)
+                    OutlinedButton(
+                        onClick = onAddContact,
+                        shape = RoundedCornerShape(8.dp),
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = Slate300),
+                        border = ButtonDefaults.outlinedButtonBorder.copy(brush = androidx.compose.ui.graphics.SolidColor(Slate700)),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        modifier = Modifier.testTag("action_save_contact")
+                    ) {
+                        Icon(Icons.Default.PersonAdd, contentDescription = "Save", modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Save", fontSize = 12.sp)
+                    }
                 }
 
                 if (result.registered && result.userId != null) {

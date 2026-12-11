@@ -36,7 +36,7 @@ import com.example.ui.theme.*
 import kotlinx.coroutines.delay
 
 @Composable
-fun rememberDirectCallInvoker(): (name: String, phone: String, simSlot: String) -> Unit {
+fun rememberDirectCallInvokerWithPrivacy(): (name: String, phone: String, simSlot: String, hideNumber: Boolean) -> Unit {
     val context = LocalContext.current
     var pendingCall by remember { mutableStateOf<Triple<String, String, String>?>(null) }
 
@@ -54,12 +54,12 @@ fun rememberDirectCallInvoker(): (name: String, phone: String, simSlot: String) 
     }
 
     return remember(context) {
-        { name, phone, simSlot ->
+        { name, phone, simSlot, hideNumber ->
             val cleaned = DirectCommunicationHelper.sanitizeDialNumber(phone)
             if (cleaned.isNotBlank() && !phone.contains("•")) {
                 NillBookRepository.recordCall(
                     name = name,
-                    phone = cleaned,
+                    phone = if (hideNumber) "Hidden Number" else cleaned,
                     type = CallType.OUTGOING,
                     mode = CallMode.SIM_CARRIER,
                     simSlot = simSlot
@@ -81,6 +81,16 @@ fun rememberDirectCallInvoker(): (name: String, phone: String, simSlot: String) 
 }
 
 @Composable
+fun rememberDirectCallInvoker(): (name: String, phone: String, simSlot: String) -> Unit {
+    val privacyInvoker = rememberDirectCallInvokerWithPrivacy()
+    return remember(privacyInvoker) {
+        { name, phone, simSlot ->
+            privacyInvoker(name, phone, simSlot, false)
+        }
+    }
+}
+
+@Composable
 fun SmartCallOptionDialog(
     contactName: String,
     phone: String,
@@ -91,16 +101,10 @@ fun SmartCallOptionDialog(
     onSimCall: (simSlot: String) -> Unit,
     secondaryPhone: String? = null,
     onCallSpecificNumber: ((selectedPhone: String, simSlot: String) -> Unit)? = null,
-    onInternetCallSpecificNumber: ((selectedPhone: String, mode: CallMode) -> Unit)? = null
+    onInternetCallSpecificNumber: ((selectedPhone: String, mode: CallMode) -> Unit)? = null,
+    hidePhone: Boolean = false
 ) {
-    val context = LocalContext.current
     var activePhone by remember(phone) { mutableStateOf(phone) }
-    var isDefaultDialer by remember { mutableStateOf(com.example.telecom.CellularCallManager.isDefaultDialer(context)) }
-    val dialerRoleLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.StartActivityForResult()
-    ) {
-        isDefaultDialer = com.example.telecom.CellularCallManager.isDefaultDialer(context)
-    }
 
     Dialog(onDismissRequest = onDismiss) {
         Surface(
@@ -147,13 +151,13 @@ fun SmartCallOptionDialog(
                         )
                         Spacer(modifier = Modifier.height(2.dp))
                         Text(
-                            text = activePhone,
-                            color = Cyan400,
+                            text = if (hidePhone) "Private Number • Friends Only" else activePhone,
+                            color = if (hidePhone) Slate400 else Cyan400,
                             fontSize = 13.sp,
                             fontFamily = FontFamily.Monospace
                         )
 
-                        if (!secondaryPhone.isNullOrBlank() && secondaryPhone != phone) {
+                        if (!hidePhone && !secondaryPhone.isNullOrBlank() && secondaryPhone != phone) {
                             Spacer(modifier = Modifier.height(8.dp))
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 listOf(phone to "Primary", secondaryPhone to "Secondary").forEach { (num, label) ->
@@ -229,48 +233,6 @@ fun SmartCallOptionDialog(
                                 )
                             }
                         }
-                    }
-                }
-
-                Surface(
-                    color = if (isDefaultDialer) Emerald400.copy(alpha = 0.12f) else Cyan400.copy(alpha = 0.12f),
-                    shape = RoundedCornerShape(10.dp),
-                    border = androidx.compose.foundation.BorderStroke(
-                        0.8.dp,
-                        if (isDefaultDialer) Emerald400.copy(alpha = 0.4f) else Cyan400.copy(alpha = 0.45f)
-                    ),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(10.dp))
-                        .clickable(enabled = !isDefaultDialer) {
-                            val roleIntent = com.example.telecom.CellularCallManager.createRequestDefaultDialerIntent(context)
-                            if (roleIntent != null) {
-                                dialerRoleLauncher.launch(roleIntent)
-                            }
-                        }
-                        .testTag("smart_call_default_dialer_banner")
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Icon(
-                            imageVector = if (isDefaultDialer) Icons.Default.CheckCircle else Icons.Default.PhoneAndroid,
-                            contentDescription = null,
-                            tint = if (isDefaultDialer) Emerald400 else Cyan400,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text(
-                            text = if (isDefaultDialer) {
-                                "In-App Call Screen Active (calls stay in NillBook)"
-                            } else {
-                                "Tap to set NillBook as Phone App (keep SIM calls in-app)"
-                            },
-                            color = if (isDefaultDialer) Emerald400 else Cyan300,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.SemiBold
-                        )
                     }
                 }
 
@@ -462,8 +424,14 @@ fun ActiveCallScreenModal(
     val badgeColor = when {
         callState.callError != null -> Red400
         callState.isConnected -> Emerald400
+        callState.statusLabel == "Ringing..." -> Cyan400
         else -> Amber400
     }
+
+    val proximityEnabled = callState.callError == null &&
+        !callState.isSpeakerOn &&
+        (callState.mode != CallMode.INTERNET_VIDEO || callState.isVideoDisabled)
+    com.example.telecom.ProximityScreenOffGuard(enabled = proximityEnabled)
 
     Dialog(
         onDismissRequest = {
@@ -540,8 +508,8 @@ fun ActiveCallScreenModal(
                     Spacer(modifier = Modifier.height(4.dp))
 
                     Text(
-                        text = callState.phone,
-                        color = Cyan400,
+                        text = if (callState.hidePhone) "Hidden Number • Friends Only" else callState.phone,
+                        color = if (callState.hidePhone) Slate400 else Cyan400,
                         fontSize = 14.sp,
                         fontFamily = FontFamily.Monospace
                     )
@@ -553,6 +521,8 @@ fun ActiveCallScreenModal(
                             callState.isConnected -> formattedDuration
                             callState.callError != null -> "Unable to Connect"
                             callState.isIncoming -> "Tap Answer to Connect"
+                            callState.statusLabel == "Calling..." -> "Waiting for recipient to come online..."
+                            callState.statusLabel == "Ringing..." -> "Ringing on recipient's phone..."
                             else -> "Calling over Internet..."
                         },
                         color = if (callState.isConnected) Slate300 else badgeColor,

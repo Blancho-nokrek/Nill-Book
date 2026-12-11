@@ -74,8 +74,16 @@ class NillBookInCallActivity : ComponentActivity() {
                     onStopDtmf = { CellularCallManager.stopDtmf() },
                     onCloseScreen = { finish() }
                 )
+
+                val shouldUseProximity = uiState != null && uiState?.isEnded != true && uiState?.isSpeakerOn != true
+                ProximityScreenOffGuard(enabled = shouldUseProximity)
             }
         }
+    }
+
+    override fun onDestroy() {
+        CallProximityController.setProximityEnabled(this, false)
+        super.onDestroy()
     }
 
     private fun configureLockScreenDisplay() {

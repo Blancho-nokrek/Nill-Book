@@ -92,6 +92,9 @@ object NillBookRepository {
     private val _profileLoadedFromCloud = MutableStateFlow(false)
     val profileLoadedFromCloud: StateFlow<Boolean> = _profileLoadedFromCloud.asStateFlow()
 
+    private val _detectedSimNumbers = MutableStateFlow<List<SimCardInfo>>(emptyList())
+    val detectedSimNumbers: StateFlow<List<SimCardInfo>> = _detectedSimNumbers.asStateFlow()
+
     // Directory users synced from Firestore /directory_entries
     private val registeredUsers = mutableListOf<User>()
 
@@ -188,11 +191,15 @@ object NillBookRepository {
                     if (initialProfile.publicKeyBase64.isNullOrBlank()) {
                         db.saveUserProfileAndDirectory(uid, domainUser, pubKey)
                     }
+                    syncDetectedSimNumbersToUser(app, uid, db, domainUser)
                 } else {
                     // Check if authenticated user needs profile completion
                     _currentUser.value = null
                 }
                 _profileLoadedFromCloud.value = true
+
+                // Auto-sync device contacts to database for cloud backup & verification
+                syncDeviceRecords(app)
 
                 db.observeUserProfile(uid).collect { fsProfile ->
                     if (fsProfile != null) {
@@ -214,17 +221,32 @@ object NillBookRepository {
                             }
                         }
                     }
+                    verifyAndSyncContactsWithDirectory(uid, db)
                 }
             }
 
             launch {
                 db.observeContacts(uid).collect { cloudContacts ->
                     if (cloudContacts.isNotEmpty()) {
-                        val localOnly = _userContacts.value.filter { local ->
-                            local.syncStatus == SyncStatus.PENDING_SYNC &&
-                                cloudContacts.none { c -> c.phone == local.phone }
-                        }
-                        _userContacts.value = (cloudContacts + localOnly).sortedBy { it.name.lowercase() }
+                        val merged = (_userContacts.value + cloudContacts)
+                            .distinctBy { c ->
+                                val d = c.phone.filter { ch -> ch.isDigit() }
+                                if (d.length >= 7) d.takeLast(10) else c.phone.trim()
+                            }
+                            .map { c ->
+                                val reg = findRegisteredUserForPhone(c.phone)
+                                if (reg != null) {
+                                    c.copy(
+                                        isRegisteredOnNillBook = true,
+                                        isOnline = reg.presence == UserPresence.ONLINE,
+                                        syncStatus = SyncStatus.SYNCED
+                                    )
+                                } else {
+                                    c.copy(syncStatus = SyncStatus.SYNCED)
+                                }
+                            }
+                            .sortedBy { it.name.lowercase() }
+                        _userContacts.value = merged
                         persistContacts()
                     }
                 }
@@ -341,6 +363,10 @@ object NillBookRepository {
                         }
                         if (call.callerId == uid) continue
 
+                        if (call.status == "CALLING") {
+                            launch { db.updateOnlineCallStatus(call.id, "RINGING") }
+                        }
+
                         val mode = if (call.mode == CallMode.INTERNET_VIDEO.name) {
                             CallMode.INTERNET_VIDEO
                         } else {
@@ -397,6 +423,9 @@ object NillBookRepository {
     ): Result<Unit> {
         val db = firestoreService ?: return Result.failure(IllegalStateException("Database unavailable"))
         val pubKey = E2EEMessagingManager.getOrCreatePublicKeyBase64(uid)
+        val detectedSims = appContext?.let { DirectCommunicationHelper.readDeviceSimNumbers(it) }.orEmpty()
+        val simNumberList = detectedSims.map { it.number }.distinct().take(4)
+        val currentUserSnapshot = _currentUser.value
         val newUser = User(
             id = uid,
             name = name.trim(),
@@ -406,21 +435,107 @@ object NillBookRepository {
             gender = gender,
             birthday = birthday,
             showNumberPublic = showPublic,
-            presence = UserPresence.ONLINE
+            presence = UserPresence.ONLINE,
+            simNumbers = simNumberList.ifEmpty { currentUserSnapshot?.simNumbers.orEmpty() }
         )
         val result = db.saveUserProfileAndDirectory(uid, newUser, pubKey)
         if (result.isSuccess) {
             saveUserSession(newUser)
             _profileLoadedFromCloud.value = true
+            appContext?.let { syncDeviceRecords(it) }
         }
         return result
     }
 
+    private suspend fun syncDetectedSimNumbersToUser(
+        context: Context,
+        uid: String,
+        db: FirestoreDatabaseService,
+        user: User
+    ) {
+        val sims = DirectCommunicationHelper.readDeviceSimNumbers(context)
+        _detectedSimNumbers.value = sims
+        if (sims.isEmpty()) return
+        val simNumList = sims.map { it.number }.distinct().take(4)
+        val primaryPhone = if (user.phone.isBlank()) simNumList.first() else user.phone
+        if (user.simNumbers != simNumList || (user.phone.isBlank() && primaryPhone.isNotBlank())) {
+            val updated = user.copy(phone = primaryPhone, simNumbers = simNumList)
+            saveUserSession(updated)
+            val pubKey = E2EEMessagingManager.getOrCreatePublicKeyBase64(uid)
+            db.saveUserProfileAndDirectory(uid, updated, pubKey)
+        }
+    }
+
+    private suspend fun verifyAndSyncContactsWithDirectory(uid: String, db: FirestoreDatabaseService) {
+        val current = _userContacts.value
+        if (current.isEmpty()) return
+        var anyChanged = false
+        val verified = current.map { c ->
+            val reg = findRegisteredUserForPhone(c.phone)
+            val newReg = reg != null
+            val newOnline = reg?.presence == UserPresence.ONLINE
+            if (c.isRegisteredOnNillBook != newReg || c.isOnline != newOnline || c.syncStatus != SyncStatus.SYNCED) {
+                anyChanged = true
+                c.copy(
+                    isRegisteredOnNillBook = newReg,
+                    isOnline = newOnline,
+                    syncStatus = SyncStatus.SYNCED
+                )
+            } else c
+        }
+        if (anyChanged) {
+            _userContacts.value = verified
+            persistContacts()
+        }
+        if (_isOnline.value) {
+            db.batchUpsertContacts(uid, verified)
+        }
+    }
+
     fun syncDeviceRecords(context: Context) {
         val app = context.applicationContext
+        val sims = DirectCommunicationHelper.readDeviceSimNumbers(app)
+        if (sims.isNotEmpty()) {
+            _detectedSimNumbers.value = sims
+            val uid = attachedUid ?: _currentUser.value?.id
+            val curUser = _currentUser.value
+            val db = firestoreService
+            if (uid != null && curUser != null && db != null && _isOnline.value) {
+                repoScope.launch {
+                    syncDetectedSimNumbersToUser(app, uid, db, curUser)
+                }
+            }
+        }
+
         val deviceContacts = DeviceContactsHelper.readDeviceContacts(app)
         if (deviceContacts.isNotEmpty()) {
-            importDeviceContacts(deviceContacts)
+            val currentList = _userContacts.value.toMutableList()
+            var addedOrUpdated = false
+            for (c in deviceContacts) {
+                val exists = currentList.any { phonesMatchNormalized(it.phone, c.phone) }
+                if (!exists && c.phone.isNotBlank()) {
+                    val reg = findRegisteredUserForPhone(c.phone)
+                    currentList.add(
+                        c.copy(
+                            isRegisteredOnNillBook = reg != null,
+                            isOnline = reg?.presence == UserPresence.ONLINE,
+                            syncStatus = if (_isOnline.value && attachedUid != null) SyncStatus.SYNCED else SyncStatus.PENDING_SYNC
+                        )
+                    )
+                    addedOrUpdated = true
+                }
+            }
+            if (addedOrUpdated) {
+                _userContacts.value = currentList.sortedBy { it.name.lowercase() }
+                persistContacts()
+            }
+            val uid = attachedUid ?: _currentUser.value?.id
+            val db = firestoreService
+            if (uid != null && db != null && _isOnline.value) {
+                repoScope.launch {
+                    verifyAndSyncContactsWithDirectory(uid, db)
+                }
+            }
         }
 
         val deviceCalls = DirectCommunicationHelper.readDeviceCallLogs(app, 40)
@@ -975,20 +1090,24 @@ object NillBookRepository {
         val e164 = PhoneUtils.toE164(query, country) ?: query.trim()
 
         val owner = synchronized(registeredUsers) {
-            registeredUsers.find { it.phone == e164 || it.phone == query.trim() }
+            registeredUsers.find { phonesMatchNormalized(it.phone, e164) || phonesMatchNormalized(it.phone, query.trim()) }
         }
         val friendStatus = getFriendStatus(meId, owner?.id)
 
         if (owner != null) {
+            val visible = friendStatus == "self" || friendStatus == "friends"
+            val rawDial = owner.phone.ifBlank { e164 }
+            val displayNumber = if (visible) rawDial else "Hidden (Add Friend to View)"
             return SearchResult(
-                number = e164,
+                number = displayNumber,
                 name = owner.name,
                 count = 0,
                 registered = true,
                 userId = owner.id,
                 friendStatus = friendStatus,
-                numberVisible = true,
-                photo = owner.photo
+                numberVisible = visible,
+                photo = owner.photo,
+                dialPhone = rawDial
             )
         }
 
@@ -1001,7 +1120,8 @@ object NillBookRepository {
                 registered = false,
                 friendStatus = "none",
                 numberVisible = true,
-                photo = savedContact.photo
+                photo = savedContact.photo,
+                dialPhone = savedContact.phone
             )
         }
 
@@ -1013,7 +1133,8 @@ object NillBookRepository {
                 count = matchingCrowd.count,
                 registered = false,
                 friendStatus = "none",
-                numberVisible = true
+                numberVisible = true,
+                dialPhone = e164
             )
         }
 
@@ -1026,7 +1147,6 @@ object NillBookRepository {
         val q = query.trim()
         if (q.length < 3) return emptyList()
 
-        val mySavedPhones = _userContacts.value.map { it.phone }.toSet()
         val results = mutableListOf<SearchResult>()
         val seenKeys = mutableSetOf<String>()
 
@@ -1035,8 +1155,8 @@ object NillBookRepository {
             val score = FuzzyMatcher.matchScore(q, u.name)
             if (score > 0) {
                 val friendStatus = getFriendStatus(meId, u.id)
-                val visible = friendStatus == "self" || friendStatus == "friends" || u.showNumberPublic || mySavedPhones.contains(u.phone)
-                val displayNum = if (visible) u.phone else PhoneUtils.maskNumber(u.phone)
+                val visible = friendStatus == "self" || friendStatus == "friends"
+                val displayNum = if (visible) u.phone else "Hidden (Add Friend to View)"
                 results.add(
                     SearchResult(
                         number = displayNum,
@@ -1046,7 +1166,8 @@ object NillBookRepository {
                         userId = u.id,
                         friendStatus = friendStatus,
                         numberVisible = visible,
-                        photo = u.photo
+                        photo = u.photo,
+                        dialPhone = u.phone
                     )
                 )
                 seenKeys.add("${u.phone}|${u.name}")
@@ -1066,7 +1187,8 @@ object NillBookRepository {
                         userId = null,
                         friendStatus = "none",
                         numberVisible = true,
-                        photo = c.photo
+                        photo = c.photo,
+                        dialPhone = c.phone
                     )
                 )
                 seenKeys.add(key)
@@ -1633,7 +1755,7 @@ object NillBookRepository {
         }
     }
 
-    fun startInternetCall(name: String, phone: String, mode: CallMode) {
+    fun startInternetCall(name: String, phone: String, mode: CallMode, hidePhone: Boolean = false) {
         onlineCallJob?.cancel()
         onlineCallObserverJob?.cancel()
         onlineCallTimeoutJob?.cancel()
@@ -1656,7 +1778,8 @@ object NillBookRepository {
                 isIncoming = false,
                 isConnected = false,
                 statusLabel = "No Internet Connection",
-                callError = "Switch to Online Mode or connect to Wi-Fi / Mobile Data to place NillBook internet calls."
+                callError = "Switch to Online Mode or connect to Wi-Fi / Mobile Data to place NillBook internet calls.",
+                hidePhone = hidePhone
             )
             return
         }
@@ -1668,7 +1791,8 @@ object NillBookRepository {
             mode = mode,
             isIncoming = false,
             isConnected = false,
-            statusLabel = "Connecting..."
+            statusLabel = "Calling...",
+            hidePhone = hidePhone
         )
 
         onlineCallJob = repoScope.launch {
@@ -1678,9 +1802,10 @@ object NillBookRepository {
 
             if (peer == null) {
                 OnlineVoiceCallEngine.playDisconnectTone()
+                val displayTarget = if (hidePhone) name else phone
                 _activeCallState.value = _activeCallState.value?.copy(
                     statusLabel = "Not Registered on NillBook",
-                    callError = "$phone is not registered on NillBook for internet calls yet. Place a SIM Call instead."
+                    callError = "$displayTarget is not registered on NillBook for internet calls yet. Place a SIM Call instead."
                 )
                 return@launch
             }
@@ -1715,12 +1840,12 @@ object NillBookRepository {
                 return@launch
             }
 
+            // WhatsApp-style: Start as "Calling..." until callee's device receives it and marks "RINGING"
             _activeCallState.value = _activeCallState.value?.copy(
                 peerUid = peer.id,
                 contactName = peerName,
-                statusLabel = "Ringing..."
+                statusLabel = "Calling..."
             )
-            OnlineVoiceCallEngine.startRingbackTone()
 
             attachActiveCallObservers(db, callId, myUid, peer.id, isOutgoing = true)
 
@@ -1732,7 +1857,7 @@ object NillBookRepository {
                     db.updateOnlineCallStatus(callId, "MISSED")
                     recordCall(
                         name = current.contactName,
-                        phone = current.phone,
+                        phone = if (current.hidePhone) "Hidden Number" else current.phone,
                         type = CallType.OUTGOING,
                         mode = current.mode,
                         simSlot = "Internet",
@@ -1774,7 +1899,7 @@ object NillBookRepository {
 
         recordCall(
             name = cur.contactName,
-            phone = cur.phone,
+            phone = if (cur.hidePhone) "Hidden Number" else cur.phone,
             type = CallType.MISSED,
             mode = cur.mode,
             simSlot = "Internet",
@@ -1800,6 +1925,12 @@ object NillBookRepository {
                 if (cur.callId != callId) return@collect
 
                 when (remote?.status) {
+                    "RINGING" -> {
+                        if (isOutgoing && !cur.isConnected && cur.statusLabel != "Ringing...") {
+                            _activeCallState.value = cur.copy(statusLabel = "Ringing...")
+                            OnlineVoiceCallEngine.startRingbackTone()
+                        }
+                    }
                     "ACCEPTED" -> {
                         if (!cur.isConnected) {
                             onlineCallTimeoutJob?.cancel()
@@ -1819,7 +1950,7 @@ object NillBookRepository {
                         onlineCallAudioJob?.cancel()
                         recordCall(
                             name = cur.contactName,
-                            phone = cur.phone,
+                            phone = if (cur.hidePhone) "Hidden Number" else cur.phone,
                             type = if (isOutgoing) CallType.OUTGOING else CallType.MISSED,
                             mode = cur.mode,
                             simSlot = "Internet",
@@ -1848,7 +1979,7 @@ object NillBookRepository {
                         val dur = if (cur.isConnected) "${cur.durationSeconds / 60}m ${cur.durationSeconds % 60}s" else "Missed"
                         recordCall(
                             name = cur.contactName,
-                            phone = cur.phone,
+                            phone = if (cur.hidePhone) "Hidden Number" else cur.phone,
                             type = logType,
                             mode = cur.mode,
                             simSlot = "Internet",
@@ -1946,7 +2077,7 @@ object NillBookRepository {
             val dur = if (cur.isConnected) "${cur.durationSeconds / 60}m ${cur.durationSeconds % 60}s" else "0m 0s"
             recordCall(
                 name = cur.contactName,
-                phone = cur.phone,
+                phone = if (cur.hidePhone) "Hidden Number" else cur.phone,
                 type = type,
                 mode = cur.mode,
                 simSlot = "Internet",
@@ -2220,12 +2351,23 @@ object NillBookRepository {
         obj.put("coverPhoto", u.coverPhoto ?: "")
         obj.put("showNumberPublic", u.showNumberPublic)
         obj.put("createdAt", u.createdAt)
+        val simArr = JSONArray()
+        u.simNumbers.forEach { simArr.put(it) }
+        obj.put("simNumbers", simArr)
         return obj.toString()
     }
 
     private fun parseUserFromJson(json: String): User? {
         return try {
             val obj = JSONObject(json)
+            val sims = mutableListOf<String>()
+            val simArr = obj.optJSONArray("simNumbers")
+            if (simArr != null) {
+                for (i in 0 until simArr.length()) {
+                    val s = simArr.optString(i)
+                    if (s.isNotBlank()) sims.add(s)
+                }
+            }
             User(
                 id = obj.optString("id", "user_me"),
                 name = obj.optString("name", "User"),
@@ -2240,7 +2382,8 @@ object NillBookRepository {
                 photo = obj.optString("photo").takeIf { it.isNotEmpty() },
                 coverPhoto = obj.optString("coverPhoto").takeIf { it.isNotEmpty() },
                 showNumberPublic = obj.optBoolean("showNumberPublic", false),
-                createdAt = obj.optString("createdAt", "2024-01-01")
+                createdAt = obj.optString("createdAt", "2024-01-01"),
+                simNumbers = sims
             )
         } catch (_: Exception) {
             null

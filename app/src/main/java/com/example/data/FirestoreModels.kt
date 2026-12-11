@@ -25,6 +25,7 @@ data class FsUserProfile(
     val coverPhoto: String? = null,
     val showNumberPublic: Boolean = false,
     val presence: String? = "ONLINE",
+    val simNumbers: List<String> = emptyList(),
     val publicKeyBase64: String? = null,
     val createdAt: Timestamp? = null,
     val updatedAt: Timestamp? = null
@@ -49,7 +50,8 @@ data class FsUserProfile(
             UserPresence.ONLINE
         },
         lastSeen = "Just now",
-        createdAt = createdAt?.toDate()?.toString()?.take(10) ?: "2025-01-01"
+        createdAt = createdAt?.toDate()?.toString()?.take(10) ?: "2025-01-01",
+        simNumbers = simNumbers.filter { it.isNotBlank() }.take(4)
     )
 
     companion object {
@@ -70,6 +72,8 @@ data class FsUserProfile(
             if (user.bio.isNotBlank()) map["bio"] = user.bio.take(400)
             if (user.about.isNotBlank()) map["about"] = user.about.take(500)
             if (user.location.isNotBlank()) map["location"] = user.location.take(160)
+            val cleanSims = user.simNumbers.map { it.trim().take(40) }.filter { it.isNotBlank() }.distinct().take(4)
+            if (cleanSims.isNotEmpty()) map["simNumbers"] = cleanSims
             user.photo?.takeIf { it.isNotBlank() && !it.startsWith("content://") }?.let { map["photo"] = it.take(512) }
             user.coverPhoto?.takeIf { it.isNotBlank() && !it.startsWith("content://") }?.let { map["coverPhoto"] = it.take(512) }
             publicKeyBase64?.takeIf { it.isNotBlank() }?.let { map["publicKeyBase64"] = it.take(512) }
@@ -91,6 +95,8 @@ data class FsUserProfile(
             if (user.bio.isNotBlank()) map["bio"] = user.bio.take(400)
             if (user.about.isNotBlank()) map["about"] = user.about.take(500)
             if (user.location.isNotBlank()) map["location"] = user.location.take(160)
+            val cleanSims = user.simNumbers.map { it.trim().take(40) }.filter { it.isNotBlank() }.distinct().take(4)
+            if (cleanSims.isNotEmpty()) map["simNumbers"] = cleanSims
             user.photo?.takeIf { it.isNotBlank() && !it.startsWith("content://") }?.let { map["photo"] = it.take(512) }
             user.coverPhoto?.takeIf { it.isNotBlank() && !it.startsWith("content://") }?.let { map["coverPhoto"] = it.take(512) }
             publicKeyBase64?.takeIf { it.isNotBlank() }?.let { map["publicKeyBase64"] = it.take(512) }

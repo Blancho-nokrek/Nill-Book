@@ -167,6 +167,45 @@ class FirestoreDatabaseService(context: Context) {
         }
     }
 
+    suspend fun batchUpsertContacts(uid: String, contacts: List<Contact>) {
+        if (contacts.isEmpty()) return
+        val path = "$COL_USERS/$uid/$COL_CONTACTS"
+        try {
+            val colRef = db.collection(COL_USERS).document(uid).collection(COL_CONTACTS)
+            val existingSnap = colRef.get().await()
+            val existingById = existingSnap.documents.associateBy { it.id }
+
+            val chunks = contacts.filter { it.phone.isNotBlank() }.chunked(400)
+            for (chunk in chunks) {
+                val batch = db.batch()
+                var writes = 0
+                for (contact in chunk) {
+                    val safeId = sanitizeDocId(contact.id.ifBlank { UUID.randomUUID().toString() })
+                    val ref = colRef.document(safeId)
+                    val existingDoc = existingById[safeId]
+                    if (existingDoc == null) {
+                        batch.set(ref, FsContact.createMap(uid, contact))
+                        writes++
+                    } else {
+                        val wasReg = existingDoc.getBoolean("isRegisteredOnNillBook") ?: false
+                        val wasOnline = existingDoc.getBoolean("isOnline") ?: false
+                        if (wasReg != contact.isRegisteredOnNillBook || wasOnline != contact.isOnline) {
+                            batch.update(ref, FsContact.updateMap(contact))
+                            writes++
+                        }
+                    }
+                }
+                if (writes > 0) {
+                    batch.commit().await()
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            FirestoreErrorHandler.handleFirestoreError(e, OperationType.WRITE, path)
+        }
+    }
+
     suspend fun deleteContact(uid: String, contactId: String) {
         val safeId = sanitizeDocId(contactId)
         val path = "$COL_USERS/$uid/$COL_CONTACTS/$safeId"
@@ -465,7 +504,7 @@ class FirestoreDatabaseService(context: Context) {
                 "calleeName" to calleeName.ifBlank { "NillBook User" }.take(120),
                 "calleePhone" to calleePhone.take(40),
                 "mode" to mode.name,
-                "status" to "RINGING",
+                "status" to "CALLING",
                 "createdAt" to FieldValue.serverTimestamp(),
                 "updatedAt" to FieldValue.serverTimestamp()
             )
@@ -508,7 +547,7 @@ class FirestoreDatabaseService(context: Context) {
                 }
                 val ringing = snap?.documents
                     ?.mapNotNull { it.toObject(FsOnlineCall::class.java) }
-                    ?.filter { it.status == "RINGING" }
+                    ?.filter { it.status == "CALLING" || it.status == "RINGING" }
                     .orEmpty()
                 trySend(ringing)
             }

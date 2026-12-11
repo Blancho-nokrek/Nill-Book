@@ -23,7 +23,8 @@ data class User(
     val presence: UserPresence = UserPresence.ONLINE,
     val lastSeen: String = "Just now",
     val twoFactorEnabled: Boolean = true,
-    val createdAt: String = "2024-01-01"
+    val createdAt: String = "2024-01-01",
+    val simNumbers: List<String> = emptyList()
 )
 
 enum class ContactGroup(val label: String) {
@@ -80,7 +81,8 @@ data class SearchResult(
     val friendStatus: String = "none", // "none", "pending_out", "pending_in", "friends", "self"
     val requestId: String? = null,
     val numberVisible: Boolean = false,
-    val photo: String? = null
+    val photo: String? = null,
+    val dialPhone: String = number
 )
 
 data class FriendItem(
@@ -200,7 +202,8 @@ data class ActiveCallState(
     val isConnected: Boolean = false,
     val peerUid: String = "",
     val statusLabel: String = if (isConnected) "Connected" else if (isIncoming) "Incoming Call" else "Calling...",
-    val callError: String? = null
+    val callError: String? = null,
+    val hidePhone: Boolean = false
 )
 
 enum class NetworkTransport(val displayName: String) {

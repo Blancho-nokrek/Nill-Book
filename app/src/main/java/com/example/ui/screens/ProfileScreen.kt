@@ -35,7 +35,7 @@ import coil.compose.AsyncImage
 import com.example.data.*
 import com.example.ui.components.ProfileAvatarPlaceholder
 import com.example.ui.components.SmartCallOptionDialog
-import com.example.ui.components.rememberDirectCallInvoker
+import com.example.ui.components.rememberDirectCallInvokerWithPrivacy
 import com.example.ui.theme.*
 
 @Composable
@@ -59,13 +59,15 @@ fun ProfileScreen(
         if (isOwnProfile) {
             currentUser
         } else {
-            NillBookRepository.getUserById(targetUserId!!) ?: User(
-                id = targetUserId,
-                name = "Directory User",
-                email = "user@nillbook.com",
-                phone = targetUserId.orEmpty(),
-                bio = "NILLBOOK Community Member"
-            )
+            NillBookRepository.getUserById(targetUserId!!)
+                ?: NillBookRepository.getUserByPhone(targetUserId)
+                ?: User(
+                    id = targetUserId,
+                    name = "Directory User",
+                    email = "user@nillbook.com",
+                    phone = targetUserId.orEmpty(),
+                    bio = "NILLBOOK Community Member"
+                )
         }
     }
 
@@ -90,7 +92,7 @@ fun ProfileScreen(
     var showEditProfileDialog by remember { mutableStateOf(false) }
     var showSettingsDialog by remember { mutableStateOf(false) }
     var showDeleteAccountConfirm by remember { mutableStateOf(false) }
-    var callDialogTarget by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var callDialogTarget by remember { mutableStateOf<Triple<String, String, Boolean>?>(null) }
     var toastMessage by remember { mutableStateOf<String?>(null) }
 
     val photoPickerLauncher = rememberLauncherForActivityResult(
@@ -281,18 +283,15 @@ fun ProfileScreen(
 
                         Spacer(modifier = Modifier.height(4.dp))
 
-                        val phoneToDisplay = remember(u, isOwnProfile, friendshipStatus) {
-                            if (isOwnProfile || u.showNumberPublic || friendshipStatus == "friends") {
-                                u.phone
-                            } else {
-                                PhoneUtils.maskNumber(u.phone)
-                            }
+                        val isPhoneVisible = isOwnProfile || friendshipStatus == "friends"
+                        val phoneToDisplay = remember(u, isPhoneVisible) {
+                            if (isPhoneVisible) u.phone else "Number Hidden (Add Friend to View)"
                         }
                         Text(
                             text = phoneToDisplay,
-                            color = Cyan400,
-                            fontSize = 14.sp,
-                            fontFamily = FontFamily.Monospace,
+                            color = if (isPhoneVisible) Cyan400 else Slate400,
+                            fontSize = if (isPhoneVisible) 14.sp else 12.sp,
+                            fontFamily = if (isPhoneVisible) FontFamily.Monospace else FontFamily.Default,
                             fontWeight = FontWeight.Medium
                         )
 
@@ -314,7 +313,7 @@ fun ProfileScreen(
                             ) {
                                 Button(
                                     onClick = {
-                                        callDialogTarget = Pair(u.name, u.phone)
+                                        callDialogTarget = Triple(u.name, u.phone, !isPhoneVisible)
                                     },
                                     colors = ButtonDefaults.buttonColors(containerColor = Emerald400, contentColor = Slate950),
                                     shape = RoundedCornerShape(10.dp),
@@ -325,15 +324,17 @@ fun ProfileScreen(
                                     Text("Call", fontWeight = FontWeight.Bold)
                                 }
 
-                                Button(
-                                    onClick = { onOpenChat?.invoke(u.phone, u.name) },
-                                    colors = ButtonDefaults.buttonColors(containerColor = Cyan400, contentColor = Slate950),
-                                    shape = RoundedCornerShape(10.dp),
-                                    modifier = Modifier.weight(1f)
-                                ) {
-                                    Icon(Icons.AutoMirrored.Filled.Chat, contentDescription = null, modifier = Modifier.size(16.dp))
-                                    Spacer(modifier = Modifier.width(6.dp))
-                                    Text("Message", fontWeight = FontWeight.Bold)
+                                if (isPhoneVisible) {
+                                    Button(
+                                        onClick = { onOpenChat?.invoke(u.phone, u.name) },
+                                        colors = ButtonDefaults.buttonColors(containerColor = Cyan400, contentColor = Slate950),
+                                        shape = RoundedCornerShape(10.dp),
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Icon(Icons.AutoMirrored.Filled.Chat, contentDescription = null, modifier = Modifier.size(16.dp))
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text("Message", fontWeight = FontWeight.Bold)
+                                    }
                                 }
 
                                 when (friendshipStatus) {
@@ -433,6 +434,13 @@ fun ProfileScreen(
                         ProfileInfoRow("Location", u.location)
                         ProfileInfoRow("Gender", u.gender)
                         ProfileInfoRow("Birthday", PhoneUtils.formatBirthday(u.birthday))
+                        if (isOwnProfile) {
+                            val detectedSims by NillBookRepository.detectedSimNumbers.collectAsState()
+                            val simDisplay = u.simNumbers.ifEmpty { detectedSims.map { it.number } }
+                            if (simDisplay.isNotEmpty()) {
+                                ProfileInfoRow("Synced SIM(s)", simDisplay.joinToString(", "))
+                            }
+                        }
                         ProfileInfoRow("Presence", if (isOnline) "Online Now" else "Offline Mode")
                         ProfileInfoRow("Two-Factor Auth", if (u.twoFactorEnabled) "Active (Secure)" else "Disabled")
                     }
@@ -791,21 +799,22 @@ fun ProfileScreen(
     }
 
     // Smart Call Dialog
-    val directCallInvoker = rememberDirectCallInvoker()
-    callDialogTarget?.let { (name, phone) ->
+    val directCallInvoker = rememberDirectCallInvokerWithPrivacy()
+    callDialogTarget?.let { (name, phone, hidePhone) ->
         SmartCallOptionDialog(
             contactName = name,
             phone = phone,
             isOnline = isOnline,
+            hidePhone = hidePhone,
             onDismiss = { callDialogTarget = null },
             onInternetAudioCall = {
-                NillBookRepository.startInternetCall(name, phone, CallMode.INTERNET_AUDIO)
+                NillBookRepository.startInternetCall(name, phone, CallMode.INTERNET_AUDIO, hidePhone = hidePhone)
             },
             onInternetVideoCall = {
-                NillBookRepository.startInternetCall(name, phone, CallMode.INTERNET_VIDEO)
+                NillBookRepository.startInternetCall(name, phone, CallMode.INTERNET_VIDEO, hidePhone = hidePhone)
             },
             onSimCall = { simSlot ->
-                directCallInvoker(name, phone, simSlot)
+                directCallInvoker(name, phone, simSlot, hidePhone)
             }
         )
     }

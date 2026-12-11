@@ -31,7 +31,7 @@ service cloud.firestore {
         && data.keys().hasOnly([
           'userId', 'name', 'email', 'phone', 'username', 'gender', 'birthday',
           'bio', 'about', 'location', 'photo', 'coverPhoto', 'showNumberPublic',
-          'presence', 'publicKeyBase64', 'createdAt', 'updatedAt'
+          'presence', 'simNumbers', 'publicKeyBase64', 'createdAt', 'updatedAt'
         ])
         && data.userId == userId
         && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
@@ -49,6 +49,7 @@ service cloud.firestore {
         && isOptionalString(data, 'photo', 512)
         && isOptionalString(data, 'coverPhoto', 512)
         && isOptionalString(data, 'presence', 24)
+        && (!('simNumbers' in data) || (data.simNumbers is list && data.simNumbers.size() <= 4))
         && isOptionalString(data, 'publicKeyBase64', 512);
     }
 
@@ -56,13 +57,14 @@ service cloud.firestore {
       return data.diff(old).affectedKeys().hasOnly([
           'name', 'email', 'phone', 'username', 'gender', 'birthday',
           'bio', 'about', 'location', 'photo', 'coverPhoto', 'showNumberPublic',
-          'presence', 'publicKeyBase64', 'updatedAt'
+          'presence', 'simNumbers', 'publicKeyBase64', 'updatedAt'
         ])
         && data.userId == old.userId
         && data.createdAt == old.createdAt
         && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
         && data.phone is string && data.phone.size() <= 40
         && data.showNumberPublic is bool
+        && (!('simNumbers' in data) || (data.simNumbers is list && data.simNumbers.size() <= 4))
         && data.updatedAt is timestamp && data.updatedAt <= request.time;
     }
 
@@ -224,7 +226,7 @@ service cloud.firestore {
         && data.calleeName is string && data.calleeName.size() >= 1 && data.calleeName.size() <= 120
         && data.calleePhone is string && data.calleePhone.size() <= 40
         && data.mode is string && data.mode in ['INTERNET_AUDIO', 'INTERNET_VIDEO']
-        && data.status == 'RINGING'
+        && data.status in ['CALLING', 'RINGING']
         && data.createdAt is timestamp && data.createdAt <= request.time
         && data.updatedAt is timestamp && data.updatedAt <= request.time;
     }
@@ -235,7 +237,8 @@ service cloud.firestore {
         && data.calleeId == old.calleeId
         && data.mode == old.mode
         && data.createdAt == old.createdAt
-        && data.status is string && data.status in ['ACCEPTED', 'DECLINED', 'ENDED', 'MISSED']
+        && data.status is string && data.status in ['RINGING', 'ACCEPTED', 'DECLINED', 'ENDED', 'MISSED']
+        && (data.status != 'RINGING' || request.auth.uid == old.calleeId)
         && data.updatedAt is timestamp && data.updatedAt <= request.time;
     }
 

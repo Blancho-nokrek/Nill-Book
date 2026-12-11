@@ -30,8 +30,6 @@ import com.example.ui.components.ProfileAvatarPlaceholder
 import com.example.ui.components.rememberDirectCallInvoker
 import com.example.ui.theme.*
 
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.ui.platform.LocalContext
 
 @Composable
@@ -50,12 +48,6 @@ fun CallsScreen(
     var showClearDialog by remember { mutableStateOf(false) }
     var showDialpad by remember { mutableStateOf(false) }
     var dialDigits by remember { mutableStateOf("") }
-    var isDefaultDialer by remember { mutableStateOf(com.example.telecom.CellularCallManager.isDefaultDialer(context)) }
-    val dialerRoleLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.StartActivityForResult()
-    ) {
-        isDefaultDialer = com.example.telecom.CellularCallManager.isDefaultDialer(context)
-    }
 
     LaunchedEffect(initialDialNumber) {
         if (!initialDialNumber.isNullOrBlank()) {
@@ -106,32 +98,15 @@ fun CallsScreen(
                         fontWeight = FontWeight.Bold
                     )
 
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        if (!isDefaultDialer) {
-                            TextButton(
-                                onClick = {
-                                    com.example.telecom.CellularCallManager
-                                        .createRequestDefaultDialerIntent(context)
-                                        ?.let { dialerRoleLauncher.launch(it) }
-                                },
-                                colors = ButtonDefaults.textButtonColors(contentColor = Emerald400),
-                                modifier = Modifier.testTag("calls_enable_inapp_phone_btn")
-                            ) {
-                                Icon(Icons.Default.PhoneInTalk, contentDescription = null, modifier = Modifier.size(15.dp))
-                                Spacer(modifier = Modifier.width(4.dp))
-                                Text("In-App Calls", fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                            }
-                        }
-                        if (callLogs.isNotEmpty()) {
-                            TextButton(
-                                onClick = { showClearDialog = true },
-                                colors = ButtonDefaults.textButtonColors(contentColor = Red400),
-                                modifier = Modifier.testTag("clear_calls_btn")
-                            ) {
-                                Icon(Icons.Default.DeleteOutline, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(modifier = Modifier.width(4.dp))
-                                Text(LanguageManager.t("clear_history"), fontSize = 12.sp)
-                            }
+                    if (callLogs.isNotEmpty()) {
+                        TextButton(
+                            onClick = { showClearDialog = true },
+                            colors = ButtonDefaults.textButtonColors(contentColor = Red400),
+                            modifier = Modifier.testTag("clear_calls_btn")
+                        ) {
+                            Icon(Icons.Default.DeleteOutline, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(LanguageManager.t("clear_history"), fontSize = 12.sp)
                         }
                     }
                 }

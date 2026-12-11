@@ -19,6 +19,7 @@
         "coverPhoto": { "type": "string" },
         "showNumberPublic": { "type": "boolean" },
         "presence": { "type": "string" },
+        "simNumbers": { "type": "array", "items": { "type": "string" } },
         "publicKeyBase64": { "type": "string" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
@@ -161,7 +162,7 @@
         "calleeName": { "type": "string" },
         "calleePhone": { "type": "string" },
         "mode": { "type": "string", "enum": ["INTERNET_AUDIO", "INTERNET_VIDEO"] },
-        "status": { "type": "string", "enum": ["RINGING", "ACCEPTED", "DECLINED", "ENDED", "MISSED"] },
+        "status": { "type": "string", "enum": ["CALLING", "RINGING", "ACCEPTED", "DECLINED", "ENDED", "MISSED"] },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },

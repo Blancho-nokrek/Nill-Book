@@ -15,11 +15,19 @@ import android.provider.CallLog
 import android.provider.Telephony
 import android.telecom.TelecomManager
 import android.telephony.SmsManager
+import android.telephony.SubscriptionManager
+import android.telephony.TelephonyManager
 import android.text.format.DateUtils
 import android.util.Log
 import android.widget.Toast
 import androidx.core.content.ContextCompat
 import java.util.UUID
+
+data class SimCardInfo(
+    val slotIndex: Int,
+    val carrierName: String,
+    val number: String
+)
 
 object DirectCommunicationHelper {
 
@@ -42,6 +50,83 @@ object DirectCommunicationHelper {
 
     fun hasReadCallLogPermission(context: Context): Boolean =
         ContextCompat.checkSelfPermission(context, Manifest.permission.READ_CALL_LOG) == PackageManager.PERMISSION_GRANTED
+
+    fun hasReadPhoneNumbersPermission(context: Context): Boolean {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.READ_PHONE_NUMBERS) == PackageManager.PERMISSION_GRANTED
+        ) {
+            return true
+        }
+        return Build.VERSION.SDK_INT < Build.VERSION_CODES.R &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.READ_PHONE_STATE) == PackageManager.PERMISSION_GRANTED
+    }
+
+    /**
+     * Reads active SIM phone numbers from SubscriptionManager / TelephonyManager when permission is granted.
+     */
+    fun readDeviceSimNumbers(context: Context): List<SimCardInfo> {
+        if (!hasReadPhoneNumbersPermission(context)) return emptyList()
+        val found = mutableListOf<SimCardInfo>()
+        val seenDigits = mutableSetOf<String>()
+
+        try {
+            val subMgr = context.getSystemService(Context.TELEPHONY_SUBSCRIPTION_SERVICE) as? SubscriptionManager
+            @Suppress("MissingPermission")
+            val activeSubs = subMgr?.activeSubscriptionInfoList.orEmpty()
+            for (sub in activeSubs) {
+                val rawNum = try {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        @Suppress("MissingPermission")
+                        subMgr?.getPhoneNumber(sub.subscriptionId).orEmpty()
+                    } else {
+                        @Suppress("DEPRECATION")
+                        sub.number.orEmpty()
+                    }
+                } catch (_: SecurityException) {
+                    ""
+                } catch (_: Exception) {
+                    ""
+                }.trim()
+                val digits = rawNum.filter { it.isDigit() }
+                if (digits.length >= 6 && seenDigits.add(digits.takeLast(10))) {
+                    val formatted = PhoneUtils.toE164(rawNum) ?: rawNum
+                    val carrier = sub.carrierName?.toString()?.takeIf { it.isNotBlank() } ?: "SIM ${sub.simSlotIndex + 1}"
+                    found.add(
+                        SimCardInfo(
+                            slotIndex = sub.simSlotIndex + 1,
+                            carrierName = carrier,
+                            number = formatted
+                        )
+                    )
+                }
+            }
+        } catch (e: SecurityException) {
+            Log.w(TAG, "SIM SubscriptionManager access denied: ${e.message}")
+        } catch (e: Exception) {
+            Log.w(TAG, "SIM SubscriptionManager failed: ${e.message}")
+        }
+
+        if (found.isEmpty()) {
+            try {
+                val tm = context.getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager
+                @Suppress("MissingPermission", "DEPRECATION")
+                val line1 = tm?.line1Number?.trim().orEmpty()
+                val digits = line1.filter { it.isDigit() }
+                if (digits.length >= 6 && seenDigits.add(digits.takeLast(10))) {
+                    found.add(
+                        SimCardInfo(
+                            slotIndex = 1,
+                            carrierName = tm?.networkOperatorName?.takeIf { it.isNotBlank() } ?: "SIM 1",
+                            number = PhoneUtils.toE164(line1) ?: line1
+                        )
+                    )
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "TelephonyManager line1Number unavailable: ${e.message}")
+            }
+        }
+        return found
+    }
 
     /**
      * Strips formatting spaces/hyphens/parentheses while preserving +, *, #, commas, semicolons, and digits.

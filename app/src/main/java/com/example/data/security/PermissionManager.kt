@@ -19,6 +19,7 @@ object PermissionManager {
 
     private const val PREFS_NAME = "nillbook_permission_prefs"
     private const val KEY_FIRST_LAUNCH_PROMPTED = "key_first_launch_prompted"
+    private const val KEY_DIALER_ROLE_PROMPTED = "key_dialer_role_prompted"
     private const val KEY_DENIED_PREFIX = "key_denied_"
 
     private var sharedPreferences: SharedPreferences? = null
@@ -41,6 +42,16 @@ object PermissionManager {
     fun markFirstLaunchPromptCompleted(context: Context) {
         val prefs = sharedPreferences ?: context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         prefs.edit().putBoolean(KEY_FIRST_LAUNCH_PROMPTED, true).apply()
+    }
+
+    fun hasPromptedDefaultDialer(context: Context): Boolean {
+        val prefs = sharedPreferences ?: context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return prefs.getBoolean(KEY_DIALER_ROLE_PROMPTED, false)
+    }
+
+    fun markDefaultDialerPrompted(context: Context) {
+        val prefs = sharedPreferences ?: context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.edit().putBoolean(KEY_DIALER_ROLE_PROMPTED, true).apply()
     }
 
     /**
@@ -108,10 +119,29 @@ object PermissionManager {
                 id = "phone_call_logs",
                 title = "Phone & Call Logs",
                 description = "Required to make direct phone calls and access your recent call history.",
-                permissions = listOf(
-                    Manifest.permission.CALL_PHONE,
-                    Manifest.permission.READ_CALL_LOG
-                )
+                permissions = buildList {
+                    add(Manifest.permission.CALL_PHONE)
+                    add(Manifest.permission.READ_CALL_LOG)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        add(Manifest.permission.READ_PHONE_NUMBERS)
+                    }
+                    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+                        add(Manifest.permission.READ_PHONE_STATE)
+                    }
+                }
+            ),
+            AppPermissionItem(
+                id = "sim_numbers",
+                title = "SIM Phone Numbers",
+                description = "Auto-detects and verifies your active SIM number(s) with your NillBook account.",
+                permissions = buildList {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        add(Manifest.permission.READ_PHONE_NUMBERS)
+                    }
+                    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+                        add(Manifest.permission.READ_PHONE_STATE)
+                    }
+                }
             ),
             AppPermissionItem(
                 id = "sms",
@@ -157,6 +187,12 @@ object PermissionManager {
             Manifest.permission.READ_SMS,
             Manifest.permission.RECEIVE_SMS
         )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            perms.add(Manifest.permission.READ_PHONE_NUMBERS)
+        }
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            perms.add(Manifest.permission.READ_PHONE_STATE)
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             perms.add(Manifest.permission.POST_NOTIFICATIONS)
         }

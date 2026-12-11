@@ -133,7 +133,7 @@ test('Online call signaling & audio chunks permit only caller and callee partici
     calleeName: 'Bob',
     calleePhone: '+8801722222222',
     mode: 'INTERNET_AUDIO',
-    status: 'RINGING',
+    status: 'CALLING',
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp()
   }));
@@ -141,6 +141,8 @@ test('Online call signaling & audio chunks permit only caller and callee partici
   await assertFails(getDocs(query(collection(eveDb, 'online_calls'), where('calleeId', '==', 'bob'))));
   await assertSucceeds(getDocs(query(collection(bobDb, 'online_calls'), where('calleeId', '==', 'bob'))));
   await assertFails(updateDoc(doc(eveDb, 'online_calls', 'call_1'), { status: 'ACCEPTED', updatedAt: serverTimestamp() }));
+  await assertFails(updateDoc(doc(aliceDb, 'online_calls', 'call_1'), { status: 'RINGING', updatedAt: serverTimestamp() }));
+  await assertSucceeds(updateDoc(doc(bobDb, 'online_calls', 'call_1'), { status: 'RINGING', updatedAt: serverTimestamp() }));
   await assertSucceeds(updateDoc(doc(bobDb, 'online_calls', 'call_1'), { status: 'ACCEPTED', updatedAt: serverTimestamp() }));
 
   await assertSucceeds(setDoc(doc(aliceDb, 'online_calls', 'call_1', 'audio_chunks', 'chunk_1'), {
